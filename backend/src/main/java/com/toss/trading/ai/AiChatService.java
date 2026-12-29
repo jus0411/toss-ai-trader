@@ -1,12 +1,8 @@
 package com.toss.trading.ai;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
 import com.toss.trading.toss.TossApiClient;
 import com.toss.trading.toss.dto.TossDto;
-import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
-import org.springframework.web.reactive.function.client.WebClient;
 
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -16,8 +12,7 @@ import java.util.Map;
 @Service
 public class AiChatService {
 
-    private final WebClient webClient;
-    private final ObjectMapper objectMapper;
+    private final GeminiClient geminiClient;
     private final TossApiClient apiClient;
 
     private static final List<Map<String, String>> STOCK_MASTER = List.of(
@@ -28,12 +23,8 @@ public class AiChatService {
             Map.of("code", "035420", "name", "NAVER")
     );
 
-    @Value("${trading.gemini.api-key:}")
-    private String geminiApiKey;
-
-    public AiChatService(WebClient.Builder webClientBuilder, ObjectMapper objectMapper, TossApiClient apiClient) {
-        this.webClient = webClientBuilder.baseUrl("https://generativelanguage.googleapis.com").build();
-        this.objectMapper = objectMapper;
+    public AiChatService(GeminiClient geminiClient, TossApiClient apiClient) {
+        this.geminiClient = geminiClient;
         this.apiClient = apiClient;
     }
 
@@ -41,8 +32,8 @@ public class AiChatService {
      * 주주님의 자유 질의에 대해 AI 퀀트 주식 컨설턴트 답변과 관련 추천 종목 카드를 생성합니다.
      */
     public Map<String, Object> chatWithAi(String userMessage) {
-        if (geminiApiKey == null || geminiApiKey.trim().isEmpty() || "your_gemini_key_here".equals(geminiApiKey)) {
-            return generateMockChatResponse(userMessage);
+        if (!geminiClient.isConfigured()) {
+            return unavailableResponse("AI가 연결되어 있지 않아 답변할 수 없습니다. .env 파일에 GEMINI_API_KEY를 등록한 뒤 서버를 다시 시작해 주세요.");
         }
 
         try {
@@ -76,32 +67,11 @@ public class AiChatService {
             promptBuilder.append("  ]\n");
             promptBuilder.append("}\n");
 
-            Map<String, Object> parts = Map.of("text", promptBuilder.toString());
-            Map<String, Object> partsContainer = Map.of("parts", List.of(parts));
-            Map<String, Object> requestBody = Map.of("contents", List.of(partsContainer));
-
-            String responseStr = webClient.post()
-                    .uri("/v1beta/models/gemini-1.5-flash:generateContent?key=" + geminiApiKey)
-                    .bodyValue(requestBody)
-                    .retrieve()
-                    .bodyToMono(String.class)
-                    .block();
-
-            JsonNode root = objectMapper.readTree(responseStr);
-            String aiText = root.path("candidates").get(0)
-                    .path("content").path("parts").get(0)
-                    .path("text").asText();
-
-            aiText = aiText.replaceAll("```json", "")
-                           .replaceAll("```", "")
-                           .trim();
-
-            Map<String, Object> result = objectMapper.readValue(aiText, Map.class);
-            return result;
+            return AiResponseSanitizer.chat(geminiClient.generateJson(promptBuilder.toString()));
 
         } catch (Exception e) {
             System.err.println("Gemini AI Chat request failed: " + e.getMessage());
-            return generateMockChatResponse(userMessage);
+            return unavailableResponse("AI 호출에 실패했습니다. 잠시 후 다시 시도하거나 GEMINI_API_KEY와 GEMINI_MODEL 설정을 확인해 주세요.");
         }
     }
 
@@ -114,47 +84,11 @@ public class AiChatService {
         return "종목(" + code + ")";
     }
 
-    private Map<String, Object> generateMockChatResponse(String userMessage) {
+    private Map<String, Object> unavailableResponse(String reason) {
         Map<String, Object> response = new HashMap<>();
-        List<Map<String, Object>> recStocks = new ArrayList<>();
-
-        if (userMessage.contains("상승") || userMessage.contains("추천") || userMessage.contains("종목")) {
-            response.put("answerText", "주주님, 실시간 퀀트 알고리즘과 거래량 지표를 분석한 결과, 반도체 및 대형 IT 섹터 종목들의 단기 상승 모멘텀이 상대적으로 매우 높게 형성되어 있습니다. 아래의 두 대형주를 주목해 보시는 것을 권장합니다.");
-            
-            Map<String, Object> s1 = new HashMap<>();
-            s1.put("code", "005930");
-            s1.put("name", "삼성전자");
-            s1.put("price", 72500);
-            s1.put("reason", "20일 이평선 지지받고 외국인 순매수세 유입 중");
-            recStocks.add(s1);
-
-            Map<String, Object> s2 = new HashMap<>();
-            s2.put("code", "000660");
-            s2.put("name", "SK하이닉스");
-            s2.put("price", 188000);
-            s2.put("reason", "HBM 공급 호재로 단기 전고점 돌파 기대");
-            recStocks.add(s2);
-        } else if (userMessage.contains("안전") || userMessage.contains("적립") || userMessage.contains("모으기")) {
-            response.put("answerText", "주주님, 주가 변동성이 심한 장세에서는 RSI 지표가 30 이하로 떨어졌을 때 분할 매수하는 'RSI 스마트 모으기' 전략이 자산을 안전하게 증식시키는 데 가장 효율적입니다.");
-            
-            Map<String, Object> s1 = new HashMap<>();
-            s1.put("code", "005930");
-            s1.put("name", "삼성전자");
-            s1.put("price", 72500);
-            s1.put("reason", "안정적인 배당 성향과 대형 우량주 리스크 분산 효과");
-            recStocks.add(s1);
-        } else {
-            response.put("answerText", String.format("주주님께서 질의해주신 '%s'에 대해 퀀트 시세 데이터와 뉴스를 융합 검토해보았습니다. 현재 시장 변동성 지수는 안정적이며 주요 관심 종목의 이평선 정배열 추세가 유지되고 있습니다.", userMessage));
-            
-            Map<String, Object> s1 = new HashMap<>();
-            s1.put("code", "352820");
-            s1.put("name", "하이브");
-            s1.put("price", 215000);
-            s1.put("reason", "실적 개선 기대로 인한 바닥권 반등 시그널 포착");
-            recStocks.add(s1);
-        }
-
-        response.put("recommendedStocks", recStocks);
+        response.put("mock", true);
+        response.put("answerText", reason);
+        response.put("recommendedStocks", List.of());
         return response;
     }
 }

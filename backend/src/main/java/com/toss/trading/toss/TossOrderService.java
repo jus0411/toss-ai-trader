@@ -15,4 +15,9 @@ public interface TossOrderService {
      * 보유한 주식을 전량 매도합니다.
      */
     OrderRecord executeSell(TradingBot bot, BigDecimal price);
+
+    /**
+     * 지정한 수량만 매도합니다. 보유 수량보다 많으면 매도하지 않고 null을 반환합니다.
+     */
+    OrderRecord executeSell(TradingBot bot, BigDecimal price, BigDecimal quantity);
 }

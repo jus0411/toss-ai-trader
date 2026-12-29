@@ -34,13 +34,13 @@ public class NewsSearchService {
         try {
             // 구글 뉴스 검색 쿼리 인코딩 (예: "삼성전자 주식")
             String query = URLEncoder.encode(stockName + " 주식", StandardCharsets.UTF_8);
-            String uri = String.format("/rss/search?q=%s&hl=ko&gl=KR&ceid=KR:ko", query);
+            String uri = String.format("https://news.google.com/rss/search?q=%s&hl=ko&gl=KR&ceid=KR:ko", query);
 
             System.out.println("[News Search] Requesting Google RSS for: " + stockName);
 
             // 1. XML 문자열 획득
             String xmlResponse = webClient.get()
-                    .uri(uri)
+                    .uri(java.net.URI.create(uri)) // 문자열로 넘기면 %가 한 번 더 인코딩됨
                     .retrieve()
                     .bodyToMono(String.class)
                     .block(); // 동기 대기
@@ -69,7 +69,8 @@ public class NewsSearchService {
 
                 // 정제 작업 (구글 뉴스 뒤에 붙는 매체 배지 [중앙일보] 등 제거)
                 if (title != null) {
-                    title = title.replaceAll("\\s-\\s.*$", "").trim();
+                    title = title.replaceAll("\\s-\\s.*$", "").replaceAll("\\p{Cntrl}+", " ").trim();
+                    title = title.length() > 200 ? title.substring(0, 200) : title;
                 }
 
                 Map<String, String> news = new HashMap<>();

@@ -7,117 +7,109 @@ import org.springframework.stereotype.Service;
 import org.springframework.web.reactive.function.client.WebClient;
 
 import java.math.BigDecimal;
-import java.time.LocalDate;
-import java.util.ArrayList;
-import java.util.HashMap;
-import java.util.List;
-import java.util.Map;
+import java.net.URI;
+import java.util.*;
 
+/**
+ * 네이버 금융의 실제 시세를 조회합니다. 조회에 실패하면 값을 지어내지 않고 결과에서 제외합니다.
+ */
 @Service
 public class RealStockPriceService {
+
+    private static final int PAGE_SIZE = 60;
+    private static final int MAX_CANDLES = 200;
+
+    public record Quote(String symbol, String name, BigDecimal price, double changePercent, long volume) {}
 
     private final WebClient webClient;
     private final ObjectMapper objectMapper;
 
     public RealStockPriceService(WebClient.Builder webClientBuilder, ObjectMapper objectMapper) {
         this.webClient = webClientBuilder
-                .baseUrl("https://m.stock.naver.com/api")
                 .defaultHeader("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
                 .build();
         this.objectMapper = objectMapper;
     }
 
     /**
-     * 네이버 금융 모바일 API를 통해 해당 종목의 진짜 실시간 현재가, 변동률, 종목명을 가져옵니다.
+     * 여러 종목의 현재가, 등락률, 누적 거래량을 한 번에 조회합니다.
      */
-    public Map<String, Object> getRealStockBasicInfo(String symbol) {
-        Map<String, Object> result = new HashMap<>();
-        result.put("symbol", symbol);
-
+    public Map<String, Quote> getQuotes(Collection<String> symbols) {
+        List<String> valid = symbols.stream().filter(RealStockPriceService::isStockCode).distinct().toList();
+        Map<String, Quote> quotes = new LinkedHashMap<>();
+        if (valid.isEmpty()) {
+            return quotes;
+        }
         try {
-            String responseStr = webClient.get()
-                    .uri("/stock/" + symbol + "/basic")
-                    .retrieve()
-                    .bodyToMono(String.class)
-                    .block();
-
-            JsonNode root = objectMapper.readTree(responseStr);
-            
-            // closePrice (현재가) 예: "57,100" -> 57100
-            String closePriceStr = root.path("closePrice").asText().replaceAll(",", "");
-            BigDecimal closePrice = new BigDecimal(closePriceStr);
-            
-            // fluctuationsRatio (등락률) 예: "1.25"
-            double changeRatio = root.path("fluctuationsRatio").asDouble();
-            String compareType = root.path("compareToPreviousPrice").path("text").asText(); // "상승", "하락", "보류"
-            if ("하락".equals(compareType) && changeRatio > 0) {
-                changeRatio = -changeRatio;
+            JsonNode root = fetch("https://polling.finance.naver.com/api/realtime/domestic/stock/" + String.join(",", valid));
+            for (JsonNode n : root.path("datas")) {
+                try {
+                    double ratio = n.path("fluctuationsRatio").asDouble();
+                    if ("FALLING".equals(n.path("compareToPreviousPrice").path("name").asText())
+                            || "하락".equals(n.path("compareToPreviousPrice").path("text").asText())) {
+                        ratio = -Math.abs(ratio);
+                    }
+                    String symbol = n.path("itemCode").asText();
+                    BigDecimal price = number(n, "closePrice");
+                    if (price.signum() > 0) {
+                        quotes.put(symbol, new Quote(symbol, n.path("stockName").asText(), price, ratio,
+                                number(n, "accumulatedTradingVolume").longValue()));
+                    }
+                } catch (NumberFormatException e) {
+                    System.err.println("Invalid Naver quote skipped: " + n.path("itemCode").asText());
+                }
             }
-
-            String stockName = root.path("stockName").asText();
-
-            result.put("name", stockName);
-            result.put("price", closePrice);
-            result.put("changeRatio", changeRatio);
-            result.put("success", true);
-            return result;
-
         } catch (Exception e) {
-            System.err.println("Failed to fetch real stock price from Naver for " + symbol + ": " + e.getMessage());
-            result.put("success", false);
-            return result;
+            System.err.println("Failed to fetch quotes from Naver: " + e.getMessage());
         }
+        return quotes;
     }
 
     /**
-     * 여러 종목의 실제 실시간 현재가 DTO 목록을 반환합니다.
-     */
-    public List<TossDto.PriceDto> getRealPrices(List<String> symbols) {
-        List<TossDto.PriceDto> list = new ArrayList<>();
-        for (String s : symbols) {
-            Map<String, Object> info = getRealStockBasicInfo(s);
-            if ((Boolean) info.getOrDefault("success", false)) {
-                BigDecimal price = (BigDecimal) info.get("price");
-                list.add(new TossDto.PriceDto(s, java.time.LocalDateTime.now().toString(), price, "KRW"));
-            }
-        }
-        return list;
-    }
-
-    /**
-     * 실제 현재가를 포함하는 과거 일봉 캔들 데이터 생성
+     * 실제 일봉을 최신순(0번이 가장 최근)으로 반환합니다. 실패하면 빈 목록을 반환합니다.
      */
     public List<TossDto.CandleDto> getRealCandles(String symbol, int count) {
-        Map<String, Object> info = getRealStockBasicInfo(symbol);
-        BigDecimal currentPrice = BigDecimal.valueOf(60000);
-        if ((Boolean) info.getOrDefault("success", false)) {
-            currentPrice = (BigDecimal) info.get("price");
+        if (!isStockCode(symbol) || count <= 0) {
+            return List.of();
         }
-
+        int wanted = Math.min(count, MAX_CANDLES);
         List<TossDto.CandleDto> candles = new ArrayList<>();
-        java.util.Random random = new java.util.Random(symbol.hashCode());
-
-        BigDecimal cur = currentPrice;
-        for (int i = 0; i < count; i++) {
-            double variation = (random.nextDouble() * 3.0 - 1.4) / 100.0;
-            BigDecimal open = cur.divide(BigDecimal.valueOf(1.0 + variation), 0, java.math.RoundingMode.HALF_UP);
-            BigDecimal close = cur;
-            BigDecimal high = open.max(close).multiply(BigDecimal.valueOf(1.0 + random.nextDouble() * 0.012)).setScale(0, java.math.RoundingMode.HALF_UP);
-            BigDecimal low = open.min(close).multiply(BigDecimal.valueOf(1.0 - random.nextDouble() * 0.012)).setScale(0, java.math.RoundingMode.HALF_UP);
-            BigDecimal volume = BigDecimal.valueOf(200_000 + random.nextInt(800_000));
-
-            TossDto.CandleDto c = new TossDto.CandleDto();
-            c.setTimestamp(LocalDate.now().minusDays(i).toString() + "T15:30:00Z");
-            c.setOpen(open);
-            c.setHigh(high);
-            c.setLow(low);
-            c.setClose(close);
-            c.setVolume(volume);
-
-            candles.add(c);
-            cur = open;
+        try {
+            for (int page = 1; candles.size() < wanted; page++) {
+                JsonNode rows = fetch(String.format(
+                        "https://m.stock.naver.com/api/stock/%s/price?pageSize=%d&page=%d", symbol, PAGE_SIZE, page));
+                for (JsonNode n : rows) {
+                    TossDto.CandleDto c = new TossDto.CandleDto();
+                    c.setTimestamp(n.path("localTradedAt").asText() + "T00:00:00+09:00");
+                    c.setOpenPrice(number(n, "openPrice"));
+                    c.setHighPrice(number(n, "highPrice"));
+                    c.setLowPrice(number(n, "lowPrice"));
+                    c.setClosePrice(number(n, "closePrice"));
+                    c.setVolume(number(n, "accumulatedTradingVolume"));
+                    c.setCurrency("KRW");
+                    candles.add(c);
+                }
+                if (rows.size() < PAGE_SIZE) {
+                    break;
+                }
+            }
+        } catch (Exception e) {
+            System.err.println("Failed to fetch daily candles from Naver for " + symbol + ": " + e.getMessage());
+            return List.of();
         }
+        return new ArrayList<>(candles.subList(0, Math.min(wanted, candles.size())));
+    }
 
-        return candles;
+    private JsonNode fetch(String url) throws Exception {
+        String body = webClient.get().uri(URI.create(url)).retrieve().bodyToMono(String.class).block();
+        return objectMapper.readTree(body);
+    }
+
+    private static BigDecimal number(JsonNode node, String field) {
+        return new BigDecimal(node.path(field).asText().replace(",", ""));
+    }
+
+    private static boolean isStockCode(String symbol) {
+        return symbol != null && symbol.matches("[0-9A-Z]{6}");
     }
 }

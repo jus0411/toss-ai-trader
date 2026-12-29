@@ -8,7 +8,6 @@ import org.springframework.web.reactive.function.BodyInserters;
 import reactor.core.publisher.Mono;
 
 import java.time.LocalDateTime;
-import java.util.Base64;
 import java.util.Map;
 
 @Service
@@ -39,7 +38,7 @@ public class TossAuthService {
      */
     public synchronized String getAccessToken() {
         // 가상 모드(Mock Mode)이면서 실제 Client ID가 설정되어 있지 않은 경우에만 가짜 토큰을 반환합니다.
-        boolean hasRealKey = clientId != null && !clientId.isEmpty() && !clientId.contains("your_toss_client_id_here");
+        boolean hasRealKey = clientId != null && !clientId.isEmpty() && !clientId.startsWith("your_");
         
         if ("mock".equalsIgnoreCase(tradingMode) && !hasRealKey) {
             return "mock-access-token-for-testing-only";
@@ -52,16 +51,14 @@ public class TossAuthService {
     }
 
     private void refreshAccessToken() {
-        System.out.println("Refreshing Toss OpenAPI Access Token via Form URL-Encoded and Basic Auth...");
+        System.out.println("Refreshing Toss OpenAPI Access Token ...");
         try {
-            String credentials = clientId + ":" + clientSecret;
-            String authHeader = "Basic " + Base64.getEncoder().encodeToString(credentials.getBytes());
-
             Map response = webClient.post()
                     .uri("/oauth2/token")
                     .contentType(MediaType.APPLICATION_FORM_URLENCODED)
-                    .header("Authorization", authHeader)
-                    .body(BodyInserters.fromFormData("grant_type", "client_credentials"))
+                    .body(BodyInserters.fromFormData("grant_type", "client_credentials")
+                            .with("client_id", clientId)
+                            .with("client_secret", clientSecret))
                     .retrieve()
                     .bodyToMono(Map.class)
                     .block();

@@ -25,9 +25,10 @@ public class EmailService {
      * 지정된 수신자에게 미려한 디자인의 HTML 이메일을 발송합니다.
      */
     public void sendHtmlEmail(String subject, String htmlContent) {
-        if (toEmail == null || toEmail.trim().isEmpty() || toEmail.contains("your_gmail_address")) {
+        if (toEmail == null || toEmail.trim().isEmpty() || toEmail.contains("your_gmail_address")
+                || fromEmail == null || fromEmail.isBlank()) {
             System.out.println("=================================================");
-            System.out.println(" [MOCK EMAIL SERVICE] Recipient not configured.");
+            System.out.println(" [MOCK EMAIL SERVICE] Sender or recipient not configured.");
             System.out.println(" Subject: " + subject);
             System.out.println(" Content (Abridged):\n" + htmlContent.substring(0, Math.min(htmlContent.length(), 500)) + "...");
             System.out.println("=================================================");
@@ -38,7 +39,7 @@ public class EmailService {
             MimeMessage message = mailSender.createMimeMessage();
             MimeMessageHelper helper = new MimeMessageHelper(message, true, "UTF-8");
             
-            helper.setFrom(fromEmail != null && !fromEmail.isEmpty() ? fromEmail : "jus04116@gmail.com");
+            helper.setFrom(fromEmail);
             helper.setTo(toEmail);
             helper.setSubject(subject);
             helper.setText(htmlContent, true);
@@ -46,7 +47,7 @@ public class EmailService {
             mailSender.send(message);
             System.out.println("Successfully sent HTML email to: " + toEmail + " | Subject: " + subject);
         } catch (Exception e) {
-            System.err.println("Failed to send email via SMTP: " + e.getMessage());
+            System.err.println("Failed to send email via SMTP: " + e.getClass().getSimpleName());
             System.out.println("=================================================");
             System.out.println(" [SMTP FALLBACK LOG] Subject: " + subject);
             System.out.println(" Content:\n" + htmlContent);

@@ -1,6 +1,8 @@
 package com.toss.trading.risk;
 
 import com.toss.trading.domain.OrderRecord;
+import com.toss.trading.domain.Position;
+import com.toss.trading.notification.SafeText;
 import com.toss.trading.domain.TradingBot;
 import com.toss.trading.repository.OrderRecordRepository;
 import com.toss.trading.repository.TradingBotRepository;
@@ -40,33 +42,14 @@ public class CircuitBreakerService {
                     .filter(o -> o.getStockCode().equals(bot.getStockCode()) && "FILLED".equalsIgnoreCase(o.getStatus()))
                     .toList();
 
-            double totalQty = 0.0;
-            double totalCost = 0.0;
-            double avgPrice = 0.0;
-
-            for (int i = symbolOrders.size() - 1; i >= 0; i--) {
-                OrderRecord o = symbolOrders.get(i);
-                if ("BUY".equalsIgnoreCase(o.getOrderType())) {
-                    totalQty += o.getQuantity();
-                    totalCost += o.getQuantity() * o.getPrice();
-                    avgPrice = totalQty > 0 ? totalCost / totalQty : 0.0;
-                } else if ("SELL".equalsIgnoreCase(o.getOrderType())) {
-                    totalQty = Math.max(0.0, totalQty - o.getQuantity());
-                    totalCost = totalQty * avgPrice;
-                    if (totalQty == 0.0) {
-                        avgPrice = 0.0;
-                        totalCost = 0.0;
-                    }
-                }
-            }
-
-            if (totalQty <= 0 || avgPrice <= 0) {
+            Position position = Position.openPositions(symbolOrders).get(bot.getStockCode());
+            if (position == null) {
                 return false; // 보유 물량이 없으면 급락 차단 대상에서 제외
             }
 
             // 급락 하락률 기준 설정 (예: 평단가 대비 -5% 이하 하락 시)
-            double dropPercent = bot.getStopLossPercent() > 0 ? bot.getStopLossPercent() : 5.0; 
-            BigDecimal averagePrice = BigDecimal.valueOf(avgPrice);
+            double dropPercent = bot.getStopLossPercent() != null && bot.getStopLossPercent() > 0 ? bot.getStopLossPercent() : 5.0;
+            BigDecimal averagePrice = BigDecimal.valueOf(position.avgPrice()).setScale(2, java.math.RoundingMode.HALF_UP);
             BigDecimal limitRatio = BigDecimal.valueOf(1.0 - (dropPercent / 100.0));
             BigDecimal triggerPrice = averagePrice.multiply(limitRatio);
 
@@ -93,13 +76,13 @@ public class CircuitBreakerService {
 
     private void sendSosEmail(TradingBot bot, BigDecimal avgPrice, BigDecimal currentPrice, double dropPercent) {
         String title = "🚨 [비상 경보] 주가 급락에 따른 자동매매 긴급 정지 (Circuit Breaker)";
-        String subtitle = String.format("감시 종목 %s (%s) 봇의 작동이 일시 정지되었습니다.", bot.getStockName(), bot.getStockCode());
+        String subtitle = String.format("감시 종목 %s (%s) 봇의 작동이 일시 정지되었습니다.", SafeText.html(bot.getStockName()), SafeText.html(bot.getStockCode()));
 
         StringBuilder html = new StringBuilder();
         html.append("<div class='card'>");
         html.append("<h3 class='card-title' style='color: #ef4444;'>위험 관리 긴급 알림</h3>");
         html.append(String.format("<p>보유 중인 <strong>%s (%s)</strong> 종목의 실시간 주가가 주주님의 평단가 대비 설정한 손실 한도인 <span class='text-red'>%s%%</span>를 초과 하락하여 시스템 안전을 위해 자동매매를 즉시 정지(Circuit Breaker) 조치하였습니다.</p>",
-                bot.getStockName(), bot.getStockCode(), dropPercent));
+                SafeText.html(bot.getStockName()), SafeText.html(bot.getStockCode()), dropPercent));
         html.append("<ul>");
         html.append(String.format("<li><strong>주주님 평단가:</strong> ₩%,.0f원</li>", avgPrice.doubleValue()));
         html.append(String.format("<li><strong>서킷브레이커 작동시가:</strong> ₩%,.0f원</li>", currentPrice.doubleValue()));

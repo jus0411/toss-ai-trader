@@ -1,15 +1,13 @@
 package com.toss.trading.ai;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
+import com.toss.trading.strategy.impl.RsiAccumulateStrategy;
 import com.toss.trading.toss.dto.TossDto;
-import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
-import org.springframework.web.reactive.function.client.WebClient;
 import reactor.core.publisher.Mono;
 
 import java.math.BigDecimal;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -17,16 +15,13 @@ import java.util.Map;
 @Service
 public class GeminiAiService {
 
-    private final WebClient webClient;
-    private final ObjectMapper objectMapper;
+    private final GeminiClient geminiClient;
+    private final AiUsageGuard usageGuard;
     private final NewsSearchService newsSearchService;
 
-    @Value("${trading.gemini.api-key:}")
-    private String geminiApiKey;
-
-    public GeminiAiService(WebClient.Builder webClientBuilder, ObjectMapper objectMapper, NewsSearchService newsSearchService) {
-        this.webClient = webClientBuilder.baseUrl("https://generativelanguage.googleapis.com").build();
-        this.objectMapper = objectMapper;
+    public GeminiAiService(GeminiClient geminiClient, AiUsageGuard usageGuard, NewsSearchService newsSearchService) {
+        this.geminiClient = geminiClient;
+        this.usageGuard = usageGuard;
         this.newsSearchService = newsSearchService;
     }
 
@@ -34,12 +29,16 @@ public class GeminiAiService {
      * 캔들 차트 데이터와 실시간 뉴스를 기반으로 Gemini AI 융합 투자 보고서를 획득합니다 (예수금 비중 수량 연산 탑재).
      */
     public Map<String, Object> analyzeStock(String symbol, String name, List<TossDto.CandleDto> candles, double cash) {
+        return usageGuard.cached("gemini:" + symbol, () -> analyze(symbol, name, candles, cash));
+    }
+
+    private Map<String, Object> analyze(String symbol, String name, List<TossDto.CandleDto> candles, double cash) {
         // 실시간 뉴스 수집
         List<Map<String, String>> newsFeed = newsSearchService.searchStockNews(name);
 
         // API 키가 없거나 디폴트 문구인 경우 더미 시뮬레이션 데이터를 즉시 반환
-        if (geminiApiKey == null || geminiApiKey.trim().isEmpty() || "your_gemini_key_here".equals(geminiApiKey)) {
-            return generateMockReport(symbol, name, candles, newsFeed, cash);
+        if (!geminiClient.isConfigured()) {
+            return generateRuleReport(candles, newsFeed, cash);
         }
 
         try {
@@ -60,6 +59,7 @@ public class GeminiAiService {
             promptBuilder.append(String.format("현재 사용자의 가용 가상 예수금(현찰): ₩%,.0f원\n\n", cash));
             
             promptBuilder.append("### 실시간 주요 뉴스 헤드라인:\n");
+            promptBuilder.append(AiResponseSanitizer.UNTRUSTED_NEWS_NOTICE);
             if (newsFeed.isEmpty()) {
                 promptBuilder.append("- 현재 종목과 관련된 주요 헤드라인 기사가 없습니다.\n");
             } else {
@@ -93,128 +93,52 @@ public class GeminiAiService {
             promptBuilder.append("  \"alternativeStocks\": [{\"code\": \"000660\", \"name\": \"SK하이닉스\"}]\n");
             promptBuilder.append("}\n");
 
-            // 2. HTTP Request Body 생성
-            Map<String, Object> parts = Map.of("text", promptBuilder.toString());
-            Map<String, Object> partsContainer = Map.of("parts", List.of(parts));
-            Map<String, Object> requestBody = Map.of("contents", List.of(partsContainer));
-
-            // 3. Gemini API 호출
-            String responseStr = webClient.post()
-                    .uri("/v1beta/models/gemini-1.5-flash:generateContent?key=" + geminiApiKey)
-                    .bodyValue(requestBody)
-                    .retrieve()
-                    .bodyToMono(String.class)
-                    .block();
-
-            // 4. 응답 파싱 및 정제
-            JsonNode root = objectMapper.readTree(responseStr);
-            String aiText = root.path("candidates").get(0)
-                    .path("content").path("parts").get(0)
-                    .path("text").asText();
-
-            aiText = aiText.replaceAll("```json", "")
-                           .replaceAll("```", "")
-                           .trim();
-
-            Map<String, Object> result = objectMapper.readValue(aiText, Map.class);
-            return result;
+            return AiResponseSanitizer.report(geminiClient.generateJson(promptBuilder.toString()), currentPrice.doubleValue(), cash);
 
         } catch (Exception e) {
             System.err.println("Gemini AI API call failed: " + e.getMessage());
-            return generateMockReport(symbol, name, candles, newsFeed, cash);
+            return generateRuleReport(candles, newsFeed, cash);
         }
     }
 
     /**
-     * Gemini API 미설정 및 장애 상황을 우회하기 위한 퀀트 모의 투자 보고서 생성기 (뉴스 및 예수금 추천 수량 포함)
+     * AI를 쓸 수 없을 때 실제 일봉의 이동평균과 RSI만으로 만드는 참고 의견. mock=true로 AI 의견이 아님을 표시합니다.
      */
-    private Map<String, Object> generateMockReport(String symbol, String name, List<TossDto.CandleDto> candles, List<Map<String, String>> newsFeed, double cash) {
-        Map<String, Object> mock = new HashMap<>();
-        double currentPrice = candles.isEmpty() ? 50000.0 : candles.get(0).getClose().doubleValue();
-        
-        java.util.Random random = new java.util.Random(symbol.hashCode());
-        int randomType = random.nextInt(3); // 0: RECOMMEND, 1: HOLD, 2: WARNING
+    private Map<String, Object> generateRuleReport(List<TossDto.CandleDto> candles, List<Map<String, String>> newsFeed, double cash) {
+        double price = candles.get(0).getClose().doubleValue();
+        double ma5 = average(candles, 5);
+        double ma20 = average(candles, 20);
+        List<TossDto.CandleDto> ascending = new ArrayList<>(candles);
+        Collections.reverse(ascending);
+        double rsi = RsiAccumulateStrategy.calculateRsi(ascending, 14);
 
         String rating = "HOLD";
-        double recommPrice = currentPrice;
-        String reason = "";
-        String newsSentiment = "시장 정체 및 중립";
-        String newsSummary = "";
-        List<Map<String, String>> alts = new ArrayList<>();
-
-        if (randomType == 0) {
+        if (candles.size() >= 20 && price > ma5 && ma5 > ma20 && rsi < 70) {
             rating = "RECOMMEND";
-            recommPrice = currentPrice;
-            reason = String.format("최근 15일 간 %s의 일봉 거래량이 점진적으로 동반 상승하고 있으며, 주요 이평선이 정배열 구간에 진입하여 단기적 강세 흐름이 예상됩니다.", name);
-            newsSentiment = "호재 발생";
-            newsSummary = !newsFeed.isEmpty() 
-                ? String.format("최근 기사 '%s' 등에서 해당 기업의 미래 성장 동력과 신규 수주 소식이 잇따르며 긍정적인 투자 분위기가 지배적입니다.", newsFeed.get(0).get("title"))
-                : "해당 종목의 차세대 신성장 사업 진출 소식이 주도적으로 시장에 퍼지며 매수 우위의 심리가 확산되고 있습니다.";
-        } else if (randomType == 1) {
-            rating = "HOLD";
-            recommPrice = Math.round(currentPrice * 0.95);
-            reason = String.format("최근 주가 흐름이 좁은 박스권에서 거래량 감소와 함께 혼조세를 보이고 있습니다. 하방 지지선인 ₩%,.0f원 대 조정 시 진입하십시오.", recommPrice);
-            newsSentiment = "시장 정체 및 중립";
-            newsSummary = !newsFeed.isEmpty()
-                ? String.format("최근 기사 '%s' 등의 흐름으로 보아, 대외 경기 지표 발표를 앞두고 투자자들의 눈치 보기 관망세가 짙어진 형국입니다.", newsFeed.get(0).get("title"))
-                : "매크로 금리 변동성에 대비한 기관 투자자들의 차분한 포지션 조정이 이어지며 특별한 단기 정서 변화는 감지되지 않습니다.";
-            
-            alts.add(Map.of("code", "000660", "name", "SK하이닉스"));
-            alts.add(Map.of("code", "373220", "name", "LG에너지솔루션"));
-        } else {
+        } else if (candles.size() >= 20 && price < ma5 && ma5 < ma20) {
             rating = "WARNING";
-            recommPrice = Math.round(currentPrice * 0.91);
-            reason = String.format("단기 급등에 따른 차익 실현 매물이 거래량과 함께 출회되며 데드크로스 징후가 포착되었습니다. 리스크 관리가 필요합니다.", recommPrice);
-            newsSentiment = "악재 우려";
-            newsSummary = !newsFeed.isEmpty()
-                ? String.format("최근 기사 '%s'에 언급된 고평가 논란 및 부진 우려 기사가 투자 심리를 억누르고 있어 단기 추가 매도 압력이 제기됩니다.", newsFeed.get(0).get("title"))
-                : "경쟁사 대비 약화된 시장 점유율 데이터와 대외 환경 악화 소식이 기사화되며 보수적 방어 태세 전환이 필요해 보입니다.";
-            
-            alts.add(Map.of("code", "005930", "name", "삼성전자"));
-            alts.add(Map.of("code", "035420", "name", "NAVER"));
         }
+        long entryPrice = Math.round("RECOMMEND".equals(rating) ? price : Math.min(price, ma20));
+        double recommendedAmount = cash * ("RECOMMEND".equals(rating) ? 0.20 : 0.05);
 
-        Map<String, Object> recParams = new HashMap<>();
-        double allocationPercent = 5.0; // HOLD/WARNING 기본 5%
-        if (randomType == 0) { // RECOMMEND
-            allocationPercent = 20.0; // 매수 추천 시 20%
-            recParams.put("amount", 100000);
-            recParams.put("intervalMinutes", 1440);
-            recParams.put("dropPercent", 3.5);
-            recParams.put("stopLossPercent", 2.5);
-            recParams.put("takeProfitPercent", 8.0);
-        } else if (randomType == 1) { // HOLD
-            recParams.put("amount", 50000);
-            recParams.put("intervalMinutes", 1440);
-            recParams.put("dropPercent", 5.0);
-            recParams.put("stopLossPercent", 3.0);
-            recParams.put("takeProfitPercent", 10.0);
-        } else { // WARNING
-            recParams.put("amount", 20000);
-            recParams.put("intervalMinutes", 1440);
-            recParams.put("dropPercent", 6.5);
-            recParams.put("stopLossPercent", 4.0);
-            recParams.put("takeProfitPercent", 12.0);
-        }
+        Map<String, Object> report = new HashMap<>();
+        report.put("mock", true);
+        report.put("rating", rating);
+        report.put("recommendedPrice", entryPrice);
+        report.put("reason", String.format(
+                "[AI 미사용 · 규칙 기반] 현재가 %,.0f원, 5일 평균 %,.0f원, 20일 평균 %,.0f원, RSI(14) %.0f 기준의 단순 추세 판정입니다.",
+                price, ma5, ma20, rsi));
+        report.put("newsSentiment", "분석 안 함");
+        report.put("newsSummary", newsFeed.isEmpty() ? "관련 뉴스를 찾지 못했습니다." : "최근 기사: " + newsFeed.get(0).get("title"));
+        report.put("recommendedParameters", Map.of("amount", 50000, "intervalMinutes", 1440, "dropPercent", 5.0,
+                "stopLossPercent", 3.0, "takeProfitPercent", 10.0));
+        report.put("recommendedAmount", Math.round(recommendedAmount));
+        report.put("recommendedQuantity", Math.max(1, (long) Math.floor(recommendedAmount / entryPrice)));
+        report.put("alternativeStocks", List.of());
+        return report;
+    }
 
-        // 예수금 비중 계산
-        double recommendedAmount = cash * (allocationPercent / 100.0);
-        int recommendedQuantity = (int) Math.floor(recommendedAmount / recommPrice);
-        if (recommendedQuantity < 1) {
-            recommendedQuantity = 1;
-        }
-
-        mock.put("rating", rating);
-        mock.put("recommendedPrice", (int) recommPrice);
-        mock.put("reason", reason);
-        mock.put("newsSentiment", newsSentiment);
-        mock.put("newsSummary", newsSummary);
-        mock.put("recommendedParameters", recParams);
-        mock.put("recommendedAmount", (int) Math.round(recommendedAmount));
-        mock.put("recommendedQuantity", recommendedQuantity);
-        mock.put("alternativeStocks", alts);
-        mock.put("mock", true);
-
-        return mock;
+    private static double average(List<TossDto.CandleDto> candles, int period) {
+        return candles.stream().limit(period).mapToDouble(c -> c.getClose().doubleValue()).average().orElse(0.0);
     }
 }

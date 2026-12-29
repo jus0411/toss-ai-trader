@@ -187,7 +187,7 @@ export default function App() {
     setAiLoading(true);
     setAiReport(null);
     try {
-      const res = await axios.get(`${API_BASE}/ai-analysis`, {
+      const res = await axios.post(`${API_BASE}/ai-analysis`, null, {
         params: { symbol }
       });
       setAiReport(res.data);
@@ -203,7 +203,7 @@ export default function App() {
     setCommitteeLoading(true);
     setAiCommitteeReport(null);
     try {
-      const res = await axios.get(`${API_BASE}/ai-committee`, {
+      const res = await axios.post(`${API_BASE}/ai-committee`, null, {
         params: { symbol }
       });
       setAiCommitteeReport(res.data);
@@ -217,7 +217,7 @@ export default function App() {
   // 여론 온도계 분석 호출
   const fetchSentimentGauge = async (symbol) => {
     try {
-      const res = await axios.get(`${API_BASE}/sentiment`, {
+      const res = await axios.post(`${API_BASE}/sentiment`, null, {
         params: { symbol }
       });
       setSentimentGauge(res.data);
@@ -271,7 +271,8 @@ export default function App() {
     if (prices.length > 0 && stockCandles.length === 0) {
       const first = prices[0];
       const botObj = bots.find(b => b.stockCode === first.symbol);
-      fetchStockCandles(first.symbol, botObj ? botObj.stockName : '관심 종목');
+      const heldObj = summary?.holdings?.find(h => h.symbol === first.symbol);
+      fetchStockCandles(first.symbol, botObj?.stockName || heldObj?.name || first.symbol);
     }
   }, [prices]);
 
@@ -352,11 +353,11 @@ export default function App() {
         setShowManualModal(false);
         fetchData();
       } else {
-        alert('보유 중인 가상 주식이 없거나 예수금이 부족하여 주문 체결에 실패했습니다.');
+        alert('보유 수량이나 예수금이 부족하여 주문 체결에 실패했습니다.');
       }
     } catch (err) {
       console.error(err);
-      alert('주문 처리 중 오류가 발생했습니다.');
+      alert(err.response?.data?.message || '주문 처리 중 오류가 발생했습니다.');
     }
   };
 
@@ -474,6 +475,16 @@ export default function App() {
         shortPeriod: Number(algoParams.shortPeriod),
         longPeriod: Number(algoParams.longPeriod)
       };
+    } else if (newBot.algorithmType === 'RSI_ACCUMULATE') {
+      paramObj = {
+        amount: Number(algoParams.amount),
+        rsiPeriod: Number(algoParams.rsiPeriod || 14),
+        rsiThreshold: Number(algoParams.rsiThreshold || 30)
+      };
+    }
+    if (tradeUnitType === 'quantity') {
+      delete paramObj.amount;
+      paramObj.quantity = Number(algoParams.quantity);
     }
 
     try {
@@ -491,7 +502,7 @@ export default function App() {
       }
     } catch (err) {
       console.error(err);
-      alert('백테스팅 중 오류가 발생했습니다.');
+      alert(err.response?.data?.message || '백테스팅 중 오류가 발생했습니다.');
     } finally {
       setBacktesting(false);
     }
@@ -672,7 +683,7 @@ export default function App() {
       setBacktestResult(null);
       fetchData();
     } catch (err) {
-      alert('봇 저장에 실패했습니다.');
+      alert(err.response?.data?.message || '봇 저장에 실패했습니다.');
     }
   };
 
@@ -703,7 +714,7 @@ export default function App() {
     if (summary.holdings && summary.holdings.length > 0) {
       summary.holdings.forEach((item) => {
         const priceObj = prices.find(p => p.symbol === item.symbol);
-        const curPrice = priceObj ? priceObj.lastPrice : 60000;
+        const curPrice = priceObj ? priceObj.lastPrice : item.avgPrice;
         pieData.push({
           name: `${item.name}`,
           value: item.quantity * curPrice
@@ -718,9 +729,7 @@ export default function App() {
 
   const pieData = getPieData();
   const latestAsset = summary?.latestAsset || { cashBalance: 0, stockEvaluation: 0, totalAsset: 0 };
-  const prevAsset = summary?.history && summary.history.length >= 2 
-    ? summary.history[summary.history.length - 2].totalAsset 
-    : latestAsset.totalAsset;
+  const prevAsset = summary?.previousTotalAsset ?? latestAsset.totalAsset;
   const pnl = latestAsset.totalAsset - prevAsset;
   const pnlRate = prevAsset > 0 ? (pnl / prevAsset) * 100 : 0;
 
@@ -1118,7 +1127,7 @@ export default function App() {
                     <p style={{ margin: '4px 0 0 0', fontSize: '12px', color: '#64748b' }}>
                       {chartType === 'asset' 
                         ? '거래 체결 시마다 미세하게 갱신되는 누적 가상자산 시계열 차트' 
-                        : '토스 OpenAPI로부터 제공받은 종목의 실시간 시세 흐름'}
+                        : '실제 일봉 시세 흐름 (토스 키가 없으면 네이버 금융)'}
                     </p>
                   </div>
                   
@@ -1216,7 +1225,7 @@ export default function App() {
                         onClick={() => setAiTab('openai')} 
                         style={{ fontSize: '11px', fontWeight: 'bold', padding: '4px 8px', borderRadius: '4px', border: 'none', background: aiTab === 'openai' ? '#6366f1' : 'rgba(255,255,255,0.05)', color: aiTab === 'openai' ? '#ffffff' : '#94a3b8', cursor: 'pointer' }}
                       >
-                        🧠 Llama 3.1 상세
+                        🧠 Groq 상세
                       </button>
                       <button 
                         onClick={() => setAiTab('sentiment')} 
@@ -1268,8 +1277,10 @@ export default function App() {
 
                             <p style={{ margin: '0 0 10px 0', fontSize: '11.5px', color: '#cbd5e1', lineHeight: '1.5' }}>
                               {aiCommitteeReport.mode === 'DUAL' 
-                                ? '본 결과는 Gemini AI와 ChatGPT의 의견을 종합하여 산출된 합의값입니다. 양측 AI의 시그널이 일치할 때 신뢰도가 가장 높습니다.'
-                                : '현재 OpenAI API 키가 설정되지 않아 Gemini AI 단독 의견으로 시그널을 제공하고 있습니다.'}
+                                ? '본 결과는 Gemini와 Groq 모델의 의견을 종합하여 산출된 합의값입니다. 양측 AI의 시그널이 일치할 때 신뢰도가 가장 높습니다.'
+                                : aiCommitteeReport.mode === 'RULE'
+                                  ? '⚠️ AI가 연결되어 있지 않습니다. 이동평균과 RSI만으로 계산한 규칙 기반 참고값이며 AI 의견이 아닙니다.'
+                                  : '현재 AI 한 곳의 단독 의견으로 시그널을 제공하고 있습니다.'}
                             </p>
                           </div>
                         )}
@@ -1278,7 +1289,7 @@ export default function App() {
                         {aiTab === 'gemini' && aiReport && (
                           <div style={{ padding: '14px', background: 'rgba(15,23,42,0.4)', borderRadius: '12px', border: '1px solid rgba(16,185,129,0.2)' }}>
                             <div className="flex-row-between" style={{ marginBottom: '10px' }}>
-                              <span style={{ fontSize: '11.5px', fontWeight: 'bold', color: '#10b981' }}>🤖 Gemini 기술적 차트 분석</span>
+                              <span style={{ fontSize: '11.5px', fontWeight: 'bold', color: '#10b981' }}>{aiReport.mock ? '📐 규칙 기반 추세 판정 (AI 미사용)' : '🤖 Gemini 기술적 차트 분석'}</span>
                               <span style={{ fontSize: '10.5px', fontWeight: 'bold', color: aiReport.rating === 'RECOMMEND' ? '#34d399' : '#f87171' }}>
                                 {aiReport.rating}
                               </span>
@@ -1288,13 +1299,13 @@ export default function App() {
                           </div>
                         )}
 
-                        {/* Tab 3: Llama 3.1 상세 */}
+                        {/* Tab 3: Groq 상세 */}
                         {aiTab === 'openai' && (
                           <div style={{ padding: '14px', background: 'rgba(15,23,42,0.4)', borderRadius: '12px', border: '1px solid rgba(99,102,241,0.2)' }}>
                             {aiCommitteeReport?.openai ? (
                               <div>
                                 <div className="flex-row-between" style={{ marginBottom: '10px' }}>
-                                  <span style={{ fontSize: '11.5px', fontWeight: 'bold', color: '#818cf8' }}>🧠 Meta Llama 3.1 70B 분석</span>
+                                  <span style={{ fontSize: '11.5px', fontWeight: 'bold', color: '#818cf8' }}>🧠 Groq 모델 분석</span>
                                   <span style={{ fontSize: '10.5px', fontWeight: 'bold', color: String(aiCommitteeReport.openai.rating) === 'RECOMMEND' ? '#34d399' : '#f87171' }}>
                                     {aiCommitteeReport.openai.rating}
                                   </span>
@@ -1305,7 +1316,7 @@ export default function App() {
                             ) : (
                               <div style={{ textAlign: 'center', padding: '12px', fontSize: '11.5px', color: '#64748b' }}>
                                 💡 .env 파일에 <strong>GROQ_API_KEY</strong>를 등록하시면,<br />
-                                Llama 3.1의 차트 검증 판단 의견을 함께 받아볼 수 있습니다!
+                                Groq 모델의 차트 검증 판단 의견을 함께 받아볼 수 있습니다!
                               </div>
                             )}
                           </div>
@@ -1381,7 +1392,7 @@ export default function App() {
                   <tbody>
                     {summary.holdings.map((item) => {
                       const priceObj = prices.find(p => p.symbol === item.symbol);
-                      const curPrice = priceObj ? priceObj.lastPrice : 60000;
+                      const curPrice = priceObj ? priceObj.lastPrice : item.avgPrice;
                       const avgPrice = item.avgPrice || 0;
                       const totalBuyCost = item.quantity * avgPrice;
                       const totalEvalAmount = item.quantity * curPrice;
@@ -1466,7 +1477,7 @@ export default function App() {
           <div className="glass-card" style={{ padding: '24px' }}>
             <h3 style={{ margin: '0 0 16px 0', fontSize: '16px', fontWeight: 'bold', display: 'flex', alignItems: 'center', gap: '8px' }}>
               <TrendingUp className="w-5 h-5 text-yellow-400" />
-              <span>🏆 전략 배틀 아레나 (최근 15일 모의 랭킹)</span>
+              <span>🏆 전략 배틀 아레나 (최근 약 40거래일 실제 시세 백테스트)</span>
             </h3>
             <div style={{ overflowX: 'auto' }}>
               <table style={{ width: '100%', borderCollapse: 'collapse', textAlign: 'left', fontSize: '13px', color: '#cbd5e1' }}>
@@ -1492,7 +1503,7 @@ export default function App() {
                         {item.profitRate >= 0 ? '+' : ''}{item.profitRate}%
                       </td>
                       <td style={{ padding: '12px', textAlign: 'right', fontFamily: 'monospace' }}>{item.totalTrades}회</td>
-                      <td style={{ padding: '12px', textAlign: 'right', fontFamily: 'monospace', color: '#34d399' }}>{item.winRate}%</td>
+                      <td style={{ padding: '12px', textAlign: 'right', fontFamily: 'monospace', color: '#34d399' }}>{item.winRate == null ? '-' : `${item.winRate}%`}</td>
                     </tr>
                   ))}
                 </tbody>
@@ -1529,14 +1540,14 @@ export default function App() {
                       transition: 'all 0.2s ease'
                     }}
                   >
-                    <div onClick={() => fetchStockCandles(p.symbol, botObj ? botObj.stockName : '관심 종목')} style={{ cursor: 'pointer', flex: 1 }}>
+                    <div onClick={() => fetchStockCandles(p.symbol, botObj?.stockName || summary?.holdings?.find(h => h.symbol === p.symbol)?.name || p.symbol)} style={{ cursor: 'pointer', flex: 1 }}>
                       <h4 style={{ margin: 0, fontSize: '14px', fontWeight: 'bold', color: '#f1f5f9' }}>
-                        {botObj?.stockName || '종목'}
+                        {botObj?.stockName || summary?.holdings?.find(h => h.symbol === p.symbol)?.name || p.symbol}
                       </h4>
                       <span style={{ fontSize: '10px', color: '#64748b' }}>{p.symbol}</span>
                     </div>
                     <div style={{ display: 'flex', alignItems: 'center', gap: '8px', textAlign: 'right' }}>
-                      <div onClick={() => fetchStockCandles(p.symbol, botObj ? botObj.stockName : '관심 종목')} style={{ cursor: 'pointer' }}>
+                      <div onClick={() => fetchStockCandles(p.symbol, botObj?.stockName || summary?.holdings?.find(h => h.symbol === p.symbol)?.name || p.symbol)} style={{ cursor: 'pointer' }}>
                         <span style={{ display: 'block', fontFamily: 'monospace', fontSize: '15px', fontWeight: 'bold', color: '#818cf8' }}>
                           ₩ {p.lastPrice ? p.lastPrice.toLocaleString() : '---'}
                         </span>
@@ -1550,7 +1561,7 @@ export default function App() {
                         onClick={() => {
                           setManualOrder({
                             stockCode: p.symbol,
-                            stockName: botObj ? botObj.stockName : '관심 종목',
+                            stockName: botObj?.stockName || summary?.holdings?.find(h => h.symbol === p.symbol)?.name || p.symbol,
                             orderType: 'BUY',
                             quantity: 1
                           });
@@ -1805,7 +1816,7 @@ export default function App() {
                 <span>💬 텔레그램 스마트 원격 제어 가이드</span>
               </h3>
               <span style={{ fontSize: '10px', background: 'rgba(16,185,129,0.12)', color: '#34d399', padding: '2px 8px', borderRadius: '12px', border: '1px solid rgba(16,185,129,0.25)' }}>
-                웹훅 연동 완료
+                봇 토큰·채팅 ID 설정 필요 (.env)
               </span>
             </div>
             <p style={{ margin: '8px 0 12px 0', fontSize: '12px', color: '#94a3b8', lineHeight: '1.4' }}>
@@ -2282,14 +2293,14 @@ export default function App() {
                   disabled={backtesting}
                   style={{ width: '100%', border: '1px solid #6366f1', background: 'rgba(99, 102, 241, 0.05)', color: '#a5b4fc', fontWeight: '600', padding: '10px 0', borderRadius: '8px', cursor: 'pointer', transition: 'opacity 0.2s', fontSize: '12px' }}
                 >
-                  {backtesting ? '시뮬레이션 분석 중...' : '📊 과거 15일 백테스팅 시뮬레이션'}
+                  {backtesting ? '시뮬레이션 분석 중...' : '📊 과거 시세 백테스팅 시뮬레이션'}
                 </button>
               )}
 
               {backtestResult && (
                 <div style={{ padding: '14px', background: '#0f172a', borderRadius: '10px', border: '1px solid rgba(99,102,241,0.2)' }}>
                   <h4 style={{ margin: '0 0 10px 0', fontSize: '12px', fontWeight: 'bold', color: '#818cf8' }}>
-                    📊 과거 15일 모의 투자 결과 리포트
+                    📊 최근 {backtestResult.tradingDays}거래일 모의 투자 결과 (수수료·세금 반영)
                   </h4>
                   <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '8px', fontSize: '11px', color: '#94a3b8', marginBottom: '12px' }}>
                     <div>
@@ -2309,10 +2320,14 @@ export default function App() {
                     <div>
                       <span>익절 성공률:</span>{' '}
                       <strong style={{ color: '#10b981' }}>
-                        {backtestResult.totalTrades > 0 ? ((backtestResult.winTrades / backtestResult.totalTrades) * 100).toFixed(0) : 0}%
+                        {backtestResult.winRate == null ? '매도 없음' : `${backtestResult.winRate}%`}
                       </strong>
                     </div>
                   </div>
+
+                  {backtestResult.message && (
+                    <p style={{ margin: '0 0 10px 0', fontSize: '11px', color: '#fbbf24' }}>⚠️ {backtestResult.message}</p>
+                  )}
 
                   <div style={{ height: '110px', width: '100%' }}>
                     <ResponsiveContainer width="100%" height="100%">
@@ -2585,7 +2600,7 @@ export default function App() {
             <div className="flex-row-between" style={{ marginBottom: '12px' }}>
               <h3 style={{ margin: 0, fontSize: '16px', fontWeight: 'bold', color: '#f1f5f9', display: 'flex', alignItems: 'center', gap: '8px' }}>
                 <Cpu className="w-5 h-5 text-indigo-400" />
-                <span>💬 Gemini & Llama 3.1 융합 AI 퀀트 주식 상담소</span>
+                <span>💬 Gemini AI 주식 상담소</span>
               </h3>
               <span style={{ fontSize: '11px', background: 'rgba(99,102,241,0.15)', color: '#a5b4fc', padding: '3px 10px', borderRadius: '12px', border: '1px solid rgba(99,102,241,0.3)', fontWeight: 'bold' }}>
                 실시간 시세 데이터 연동 중

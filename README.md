@@ -16,14 +16,23 @@
 
 ---
 
+## 🔒 보안 구조
+
+* **로그인 기능이 없어 이 PC에서만 동작합니다.** `127.0.0.1`이 아닌 주소로는 시작되지 않고, 다른 사이트나 터널·프록시를 거친 요청은 거부합니다. 8081 포트를 외부에 공개하지 마세요.
+* **텔레그램 명령**은 서버가 5초마다 직접 가져옵니다(폴링). 웹훅이나 포트 개방이 필요 없습니다. 이전에 웹훅을 등록했다면 `deleteWebhook`으로 해제해야 합니다. 그룹 채팅을 등록하면 구성원 모두가 명령을 실행할 수 있으니 개인 채팅을 사용하세요.
+* **호재 뉴스 자동 매수**는 기본으로 꺼져 있고 알림만 보냅니다(`NEWS_AUTO_BUY`).
+
+---
+
 ## ✨ 핵심 기능 (Key Features)
 
 1. **토스증권 OpenAPI 실시간 연동**
    * 실시간 계좌 잔고 조회, 주문 접수(매수/매도), 보유 종목 평가손익 연동
-   * 모의 트레이딩(Mock Mode) 및 실전 트레이딩(Real Mode) 지원
+   * **모의 트레이딩(Mock Mode)만 지원합니다.** 실전 모드는 주문 체결 확인이 구현되지 않아 차단되어 있으며, `TRADING_MODE=real`이면 서버가 시작되지 않습니다.
 2. **AI 투자위원회 (AI Multi-Agent Committee)**
-   * **Google Gemini 1.5 Flash:** 실시간 차트 데이터(일봉/이평선/거래량) 및 최신 뉴스 헤드라인을 융합 분석하여 매매 시그널(RECOMMEND/HOLD/WARNING) 및 적정 진입가 산출
-   * **Meta Llama 3.1 70B (Groq):** 거시 경제 및 독립적 차트 분석을 통한 듀얼 검증 및 합의(Consensus) 도출
+   * **Google Gemini (`GEMINI_MODEL`로 변경 가능):** 실시간 차트 데이터(일봉/이평선/거래량) 및 최신 뉴스 헤드라인을 융합 분석하여 매매 시그널(RECOMMEND/HOLD/WARNING) 및 적정 진입가 산출
+   * AI 의견은 화면 참고용이며 자동매매 판단에는 사용하지 않습니다. 키가 없으면 규칙 기반 참고값을 표시합니다.
+   * **Groq 모델 (`GROQ_MODEL`로 변경 가능):** 거시 경제 및 독립적 차트 분석을 통한 듀얼 검증 및 합의(Consensus) 도출
 3. **실시간 뉴스 및 시장 감성(Sentiment) 분석**
    * 네이버/구글 금융 뉴스 크롤링 기반 개미 투자자 여론 및 시장 호악재 분석
 4. **리스크 관리 시스템 (Circuit Breaker)**
@@ -36,13 +45,13 @@
 ## 🛠️ 기술 스택 (Tech Stack)
 
 ### Backend
-* **Language / Framework:** Java 17+, Spring Boot 3.x
+* **Language / Framework:** Java 21 (18에서는 `-Djava.version=18`로 빌드), Spring Boot 3.x
 * **Data Access:** Spring Data JPA, SQLite
 * **Web Client:** Spring WebFlux (`WebClient`)
 * **AI Integration:** Google Gemini API, Groq (Llama 3.1)
 
 ### Frontend
-* **Library / Build:** React 18, Vite
+* **Library / Build:** React 19, Vite
 * **Styling:** Tailwind CSS, Lucide Icons
 * **Charts:** Recharts
 
@@ -64,7 +73,7 @@ cp .env.example .env
 
 `.env` 파일 내용 편집:
 ```properties
-# 'mock' (가상 모의투자 권장) 또는 'real' (실전 매매)
+# mock(가상 모의투자)만 지원
 TRADING_MODE=mock
 
 # 토스 OpenAPI 인증키 (토스 개발자 센터 발급)
@@ -88,7 +97,7 @@ REPORT_EMAIL_RECIPIENT=
 ### 3. 백엔드 실행 (Spring Boot)
 ```bash
 cd backend
-./mvnw spring-boot:run
+mvn spring-boot:run
 ```
 > 백엔드 포트: `http://localhost:8081`
 

@@ -15,6 +15,7 @@ public class BackendApplication {
     public static void main(String[] args) {
         loadEnv();
         SpringApplication.run(BackendApplication.class, args);
+        System.out.println("Auto Trading System Mode: MOCK");
     }
 
     private static void loadEnv() {
@@ -37,9 +38,9 @@ public class BackendApplication {
                     if (eqIdx > 0) {
                         String key = line.substring(0, eqIdx).trim();
                         String value = line.substring(eqIdx + 1).trim();
-                        if (value.startsWith("\"") && value.endsWith("\"")) {
+                        if (value.length() >= 2 && value.startsWith("\"") && value.endsWith("\"")) {
                             value = value.substring(1, value.length() - 1);
-                        } else if (value.startsWith("'") && value.endsWith("'")) {
+                        } else if (value.length() >= 2 && value.startsWith("'") && value.endsWith("'")) {
                             value = value.substring(1, value.length() - 1);
                         }
                         System.setProperty(key, value);
