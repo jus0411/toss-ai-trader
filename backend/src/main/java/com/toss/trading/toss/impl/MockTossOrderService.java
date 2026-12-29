@@ -6,8 +6,6 @@ import com.toss.trading.domain.TradingBot;
 import com.toss.trading.repository.AssetHistoryRepository;
 import com.toss.trading.repository.OrderRecordRepository;
 import com.toss.trading.toss.TossOrderService;
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -22,23 +20,20 @@ public class MockTossOrderService implements TossOrderService {
 
     private final AssetHistoryRepository assetHistoryRepository;
     private final OrderRecordRepository orderRecordRepository;
-    private final ObjectMapper objectMapper;
     private static final BigDecimal INITIAL_CASH = BigDecimal.valueOf(10_000_000); // 가상 계좌 초기 자금 1,000만원
 
     public MockTossOrderService(
             AssetHistoryRepository assetHistoryRepository,
-            OrderRecordRepository orderRecordRepository,
-            ObjectMapper objectMapper) {
+            OrderRecordRepository orderRecordRepository) {
         this.assetHistoryRepository = assetHistoryRepository;
         this.orderRecordRepository = orderRecordRepository;
-        this.objectMapper = objectMapper;
     }
 
     /**
      * 현재 가상 자산 상태를 가져오거나 없으면 초기화하여 반환합니다.
      */
     private AssetHistory getOrCreateCurrentAsset() {
-        return assetHistoryRepository.findFirstByOrderByRecordTimeDesc()
+        return assetHistoryRepository.findFirstByOrderByRecordTimeDescIdDesc()
                 .orElseGet(() -> {
                     AssetHistory initial = new AssetHistory();
                     initial.setRecordDate(LocalDate.now());
@@ -77,8 +72,9 @@ public class MockTossOrderService implements TossOrderService {
         nextAsset.setRecordDate(LocalDate.now());
         nextAsset.setRecordTime(LocalDateTime.now());
         nextAsset.setCashBalance(remainingCash.doubleValue());
-        nextAsset.setStockEvaluation(currentAsset.getStockEvaluation());
-        nextAsset.setTotalAsset(remainingCash.doubleValue() + currentAsset.getStockEvaluation());
+        // 매수한 만큼 현금이 주식으로 바뀐 것이므로 총자산은 변하지 않아야 합니다.
+        nextAsset.setStockEvaluation(currentAsset.getStockEvaluation() + cost.doubleValue());
+        nextAsset.setTotalAsset(nextAsset.getCashBalance() + nextAsset.getStockEvaluation());
         assetHistoryRepository.save(nextAsset);
 
         // 주문 기록 저장
@@ -101,6 +97,16 @@ public class MockTossOrderService implements TossOrderService {
     @Override
     @Transactional
     public synchronized OrderRecord executeSell(TradingBot bot, BigDecimal price) {
+        return sell(bot, price, null);
+    }
+
+    @Override
+    @Transactional
+    public synchronized OrderRecord executeSell(TradingBot bot, BigDecimal price, BigDecimal quantity) {
+        return sell(bot, price, quantity);
+    }
+
+    private OrderRecord sell(TradingBot bot, BigDecimal price, BigDecimal quantity) {
         // 이 봇(종목코드)으로 체결된 가상 매매 전체 내역을 가져와 현재 가상 보유 수량을 파악
         List<OrderRecord> orders = orderRecordRepository.findAllByOrderByOrderTimeDesc();
         BigDecimal boughtQty = orders.stream()
@@ -120,20 +126,11 @@ public class MockTossOrderService implements TossOrderService {
             return null;
         }
 
-        BigDecimal sellQty = holdingsQty;
-        if (bot.getParameters() != null && !bot.getParameters().trim().isEmpty()) {
-            try {
-                JsonNode paramsNode = objectMapper.readTree(bot.getParameters());
-                if (paramsNode.has("manualSellQty")) {
-                    BigDecimal manualSellQty = BigDecimal.valueOf(paramsNode.get("manualSellQty").asDouble());
-                    if (manualSellQty.compareTo(BigDecimal.ZERO) > 0 && manualSellQty.compareTo(holdingsQty) <= 0) {
-                        sellQty = manualSellQty;
-                    }
-                }
-            } catch (Exception e) {
-                // 기본 전량 매도로 후행 처리
-            }
+        if (quantity != null && (quantity.signum() <= 0 || quantity.compareTo(holdingsQty) > 0)) {
+            System.out.printf("[Mock Order] Failed to sell %s: requested %s, holding %s%n", bot.getStockCode(), quantity, holdingsQty);
+            return null;
         }
+        BigDecimal sellQty = quantity != null ? quantity : holdingsQty;
 
         BigDecimal revenue = price.multiply(sellQty);
         AssetHistory currentAsset = getOrCreateCurrentAsset();

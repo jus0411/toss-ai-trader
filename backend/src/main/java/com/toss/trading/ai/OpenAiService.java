@@ -17,29 +17,38 @@ public class OpenAiService {
 
     private final WebClient webClient;
     private final ObjectMapper objectMapper;
+    private final AiUsageGuard usageGuard;
     private final NewsSearchService newsSearchService;
 
     @Value("${trading.groq.api-key:}")
     private String groqApiKey;
 
-    public OpenAiService(WebClient.Builder webClientBuilder, ObjectMapper objectMapper, NewsSearchService newsSearchService) {
+    @Value("${trading.groq.model}")
+    private String groqModel;
+
+    public OpenAiService(WebClient.Builder webClientBuilder, ObjectMapper objectMapper, NewsSearchService newsSearchService, AiUsageGuard usageGuard) {
         // Groq API는 OpenAI와 100% 규격이 호환되는 엔드포인트를 제공합니다.
         this.webClient = webClientBuilder.baseUrl("https://api.groq.com/openai/v1").build();
         this.objectMapper = objectMapper;
+        this.usageGuard = usageGuard;
         this.newsSearchService = newsSearchService;
     }
 
     public boolean isConfigured() {
-        return groqApiKey != null && !groqApiKey.trim().isEmpty() && !"your_groq_api_key_here".equals(groqApiKey);
+        return GeminiClient.isRealKey(groqApiKey);
     }
 
     /**
-     * 동일한 차트/뉴스 기반으로 Meta Llama 3.1 70B 모델의 의견을 획득합니다 (Groq API 무료 한도 연동).
+     * 동일한 차트/뉴스 기반으로 Groq 모델의 의견을 획득합니다 (Groq API 무료 한도 연동).
      */
     public Map<String, Object> analyzeStock(String symbol, String name, List<TossDto.CandleDto> candles, double cash) {
         if (!isConfigured()) {
             return null; // Groq API 키가 없으면 AI 투자위원회가 Gemini 단일 모드로 부드럽게 작동함.
         }
+        return usageGuard.cached("groq:" + symbol, () -> analyze(symbol, name, candles, cash));
+    }
+
+    private Map<String, Object> analyze(String symbol, String name, List<TossDto.CandleDto> candles, double cash) {
 
         try {
             List<Map<String, String>> newsFeed = newsSearchService.searchStockNews(name);
@@ -59,7 +68,7 @@ public class OpenAiService {
             promptBuilder.append(String.format("\n현재가: ₩%,.0f원\n", currentPrice.doubleValue()));
             promptBuilder.append(String.format("사용자의 예수금 잔고: ₩%,.0f원\n\n", cash));
             
-            promptBuilder.append("### 주요 뉴스:\n");
+            promptBuilder.append("### 주요 뉴스:\n").append(AiResponseSanitizer.UNTRUSTED_NEWS_NOTICE);
             for (int i = 0; i < newsFeed.size(); i++) {
                 promptBuilder.append(String.format("%d. %s\n", i + 1, newsFeed.get(i).get("title")));
             }
@@ -81,14 +90,14 @@ public class OpenAiService {
             );
             Map<String, Object> responseFormat = Map.of("type", "json_object");
             
-            // Groq의 고성능 대형 오픈소스 모델인 Llama 3.1 70B 지정
             Map<String, Object> requestBody = Map.of(
-                    "model", "llama-3.1-70b-versatile",
+                    "model", groqModel,
                     "messages", List.of(message),
                     "response_format", responseFormat
             );
 
             // 3. HTTP API 전송 (Groq API Key 헤더 인증)
+            usageGuard.acquire();
             String responseStr = webClient.post()
                     .uri("/chat/completions")
                     .contentType(MediaType.APPLICATION_JSON)
@@ -101,11 +110,10 @@ public class OpenAiService {
             JsonNode root = objectMapper.readTree(responseStr);
             String aiJsonText = root.path("choices").get(0).path("message").path("content").asText();
 
-            Map<String, Object> result = objectMapper.readValue(aiJsonText, Map.class);
-            return result;
+            return AiResponseSanitizer.report(objectMapper.readValue(aiJsonText, Map.class), currentPrice.doubleValue(), cash);
 
         } catch (Exception e) {
-            System.err.println("Groq Llama 3.1 API call failed: " + e.getMessage());
+            System.err.println("Groq API call failed: " + e.getMessage());
             return null;
         }
     }

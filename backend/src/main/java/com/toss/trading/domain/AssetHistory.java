@@ -33,4 +33,8 @@ public class AssetHistory {
 
     @Column(name = "total_asset", nullable = false)
     private Double totalAsset;
+
+    // 킬스위치 발동 후의 새 손실 계산 기준점 여부
+    @Column(name = "risk_baseline")
+    private Boolean riskBaseline;
 }

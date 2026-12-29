@@ -1,13 +1,14 @@
 package com.toss.trading.telegram;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
+import com.toss.trading.notification.SafeText;
 import com.toss.trading.domain.AssetHistory;
 import com.toss.trading.domain.TradingBot;
 import com.toss.trading.repository.AssetHistoryRepository;
 import com.toss.trading.repository.TradingBotRepository;
 import com.toss.trading.toss.TossApiClient;
-import com.toss.trading.toss.TossOrderService;
-import com.toss.trading.toss.dto.TossDto;
+import com.toss.trading.domain.Position;
+import com.toss.trading.repository.OrderRecordRepository;
+import com.toss.trading.risk.AccountKillSwitchService;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 import org.springframework.web.reactive.function.client.WebClient;
@@ -22,10 +23,10 @@ public class TelegramBotCommandService {
 
     private final TradingBotRepository botRepository;
     private final AssetHistoryRepository assetHistoryRepository;
-    private final TossOrderService orderService;
+    private final OrderRecordRepository orderRepository;
+    private final AccountKillSwitchService killSwitchService;
     private final TossApiClient apiClient;
     private final WebClient webClient;
-    private final ObjectMapper objectMapper;
 
     @Value("${trading.telegram.bot-token:}")
     private String botToken;
@@ -35,15 +36,17 @@ public class TelegramBotCommandService {
 
     public TelegramBotCommandService(TradingBotRepository botRepository,
                                      AssetHistoryRepository assetHistoryRepository,
-                                     TossOrderService orderService,
+                                     OrderRecordRepository orderRepository,
+                                     AccountKillSwitchService killSwitchService,
                                      TossApiClient apiClient,
-                                     ObjectMapper objectMapper) {
+                                     WebClient.Builder webClientBuilder,
+                                     @Value("${trading.telegram.api-url}") String apiUrl) {
         this.botRepository = botRepository;
         this.assetHistoryRepository = assetHistoryRepository;
-        this.orderService = orderService;
+        this.orderRepository = orderRepository;
+        this.killSwitchService = killSwitchService;
         this.apiClient = apiClient;
-        this.objectMapper = objectMapper;
-        this.webClient = WebClient.builder().baseUrl("https://api.telegram.org").build();
+        this.webClient = webClientBuilder.baseUrl(apiUrl).build();
     }
 
     /**
@@ -71,8 +74,7 @@ public class TelegramBotCommandService {
     }
 
     private void handleStatus(String chatId) {
-        List<AssetHistory> history = assetHistoryRepository.findAllByOrderByRecordDateAsc();
-        AssetHistory latest = history.isEmpty() ? null : history.get(history.size() - 1);
+        AssetHistory latest = assetHistoryRepository.findFirstByOrderByRecordTimeDescIdDesc().orElse(null);
 
         StringBuilder sb = new StringBuilder();
         sb.append("📊 [TOSS AUTO TRADER 실시간 상태 리포트]\n\n");
@@ -126,32 +128,15 @@ public class TelegramBotCommandService {
     }
 
     private void handleSellAll(String chatId) {
-        List<TradingBot> activeBots = botRepository.findByActive(true);
-        if (activeBots.isEmpty()) {
-            sendResponse(chatId, "⚪ 현재 가동 중인 자동매매 봇이 없어 청산할 주식이 없습니다.");
+        killSwitchService.stopAllBots("정지됨 / 텔레그램 긴급 청산 명령");
+        java.util.Set<String> held = Position.openPositions(orderRepository.findAllByOrderByOrderTimeDesc()).keySet();
+        if (held.isEmpty()) {
+            sendResponse(chatId, "⚪ 모든 봇을 정지했습니다. 청산할 보유 주식은 없습니다.");
             return;
         }
+        int count = killSwitchService.liquidateAll(apiClient.getPriceMap(held));
 
-        // 1. 모든 봇 정지
-        for (TradingBot bot : activeBots) {
-            bot.setActive(false);
-            bot.setStatusMessage("정지됨 / 텔레그램 긴급 청산 명령");
-            botRepository.save(bot);
-        }
-
-        // 2. 보유한 가상 주식 강제 전량 매도
-        int count = 0;
-        for (TradingBot bot : activeBots) {
-            if ("PORTFOLIO".equals(bot.getStockCode())) {
-                continue;
-            }
-            List<TossDto.CandleDto> candles = apiClient.getCandles(bot.getStockCode(), "1d", 1);
-            BigDecimal currentPrice = candles.isEmpty() ? BigDecimal.valueOf(60000) : candles.get(0).getClose();
-            orderService.executeSell(bot, currentPrice);
-            count++;
-        }
-
-        sendResponse(chatId, String.format("🚨 [긴급 셧다운 청산] 모든 활성 봇(%d개)을 정지시키고 보유 주식을 일괄 시장가 매도 청산 처리했습니다.", count));
+        sendResponse(chatId, String.format("🚨 [긴급 셧다운 청산] 모든 봇을 정지시키고 보유 %d종목 중 %d종목을 매도했습니다.", held.size(), count));
     }
 
     private void handleHelp(String chatId) {
@@ -184,10 +169,10 @@ public class TelegramBotCommandService {
                     .toBodilessEntity()
                     .subscribe(
                             res -> System.out.println("Telegram command response successfully sent."),
-                            err -> System.err.println("Failed to send telegram message: " + err.getMessage())
+                            err -> System.err.println("Failed to send telegram message: " + SafeText.error(err))
                     );
         } catch (Exception e) {
-            System.err.println("Telegram send error: " + e.getMessage());
+            System.err.println("Telegram send error: " + SafeText.error(e));
         }
     }
 }

@@ -1,10 +1,12 @@
 package com.toss.trading.notification.impl;
 
 import com.toss.trading.domain.AssetHistory;
+import com.toss.trading.risk.AssetValuationService;
 import com.toss.trading.domain.OrderRecord;
 import com.toss.trading.repository.AssetHistoryRepository;
 import com.toss.trading.repository.OrderRecordRepository;
 import com.toss.trading.notification.NotificationService;
+import com.toss.trading.notification.SafeText;
 import jakarta.mail.internet.MimeMessage;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.mail.javamail.JavaMailSender;
@@ -38,6 +40,7 @@ public class CombinedNotificationService implements NotificationService {
             AssetHistoryRepository assetHistoryRepository,
             OrderRecordRepository orderRepository,
             WebClient.Builder webClientBuilder,
+            @Value("${trading.telegram.api-url}") String telegramApiUrl,
             @Value("${trading.telegram.bot-token:}") String telegramBotToken,
             @Value("${trading.telegram.chat-id:}") String telegramChatId,
             @Value("${trading.report.email-recipient:}") String emailRecipient,
@@ -46,7 +49,7 @@ public class CombinedNotificationService implements NotificationService {
         this.mailSender = mailSender;
         this.assetHistoryRepository = assetHistoryRepository;
         this.orderRepository = orderRepository;
-        this.webClient = webClientBuilder.baseUrl("https://api.telegram.org").build();
+        this.webClient = webClientBuilder.baseUrl(telegramApiUrl).build();
         this.telegramBotToken = telegramBotToken;
         this.telegramChatId = telegramChatId;
         this.emailRecipient = emailRecipient;
@@ -74,17 +77,19 @@ public class CombinedNotificationService implements NotificationService {
                     .bodyToMono(String.class)
                     .subscribe(
                             res -> System.out.println("Telegram alert sent successfully."),
-                            err -> System.err.println("Failed to send Telegram alert: " + err.getMessage())
+                            err -> System.err.println("Failed to send Telegram alert: " + SafeText.error(err))
                     );
         } catch (Exception e) {
-            System.err.println("Exception sending Telegram message: " + e.getMessage());
+            System.err.println("Exception sending Telegram message: " + SafeText.error(e));
         }
     }
 
     @Override
     public void sendDailyReport() {
         LocalDate today = LocalDate.now();
-        AssetHistory todayAsset = assetHistoryRepository.findByRecordDate(today).orElse(null);
+        AssetHistory todayAsset = assetHistoryRepository.findFirstByOrderByRecordTimeDescIdDesc()
+                .filter(a -> today.equals(a.getRecordDate()))
+                .orElse(null);
         if (todayAsset == null) {
             System.out.println("No asset history logged for today, skipping email report.");
             return;
@@ -107,7 +112,7 @@ public class CombinedNotificationService implements NotificationService {
             mailSender.send(message);
             System.out.println("Daily email report sent successfully to " + emailRecipient);
         } catch (Exception e) {
-            System.err.println("Failed to send daily email report: " + e.getMessage());
+            System.err.println("Failed to send daily email report: " + SafeText.error(e));
         }
     }
 
@@ -130,10 +135,10 @@ public class CombinedNotificationService implements NotificationService {
                     .bodyToMono(String.class)
                     .subscribe(
                             res -> System.out.println("Telegram custom message sent successfully."),
-                            err -> System.err.println("Failed to send Telegram custom message: " + err.getMessage())
+                            err -> System.err.println("Failed to send Telegram custom message: " + SafeText.error(err))
                     );
         } catch (Exception e) {
-            System.err.println("Exception sending Telegram custom message: " + e.getMessage());
+            System.err.println("Exception sending Telegram custom message: " + SafeText.error(e));
         }
     }
 
@@ -149,7 +154,7 @@ public class CombinedNotificationService implements NotificationService {
                 "<b>총금액:</b> %,.0f 원\n" +
                 "<b>시간:</b> %s",
                 emoji, modeBadge,
-                order.getStockName(), order.getStockCode(),
+                SafeText.html(order.getStockName()), SafeText.html(order.getStockCode()),
                 order.getPrice(),
                 order.getQuantity(),
                 order.getPrice() * order.getQuantity(),
@@ -159,13 +164,8 @@ public class CombinedNotificationService implements NotificationService {
 
     private String buildDailyReportHtml(AssetHistory todayAsset) {
         // 전일 대비 수익률 계산을 위해 전일 자산 데이터 조회
-        List<AssetHistory> history = assetHistoryRepository.findAllByOrderByRecordDateAsc();
-        double prevTotalAsset = todayAsset.getTotalAsset();
-        
-        if (history.size() >= 2) {
-            // 오늘 데이터 바로 직전의 데이터 획득
-            prevTotalAsset = history.get(history.size() - 2).getTotalAsset();
-        }
+        List<AssetHistory> history = assetHistoryRepository.findAllByOrderByRecordTimeAscIdAsc();
+        double prevTotalAsset = AssetValuationService.dailyBaseline(history).getTotalAsset();
 
         double dailyProfit = todayAsset.getTotalAsset() - prevTotalAsset;
         double dailyProfitRate = prevTotalAsset > 0 ? (dailyProfit / prevTotalAsset) * 100.0 : 0.0;
@@ -192,7 +192,7 @@ public class CombinedNotificationService implements NotificationService {
                         "  <td style='padding: 8px; border-bottom: 1px solid #ddd; text-align:right;'>%,.0f원</td>" +
                         "</tr>",
                         o.getOrderTime().format(DateTimeFormatter.ofPattern("HH:mm:ss")),
-                        o.getStockName(), o.getStockCode(),
+                        SafeText.html(o.getStockName()), SafeText.html(o.getStockCode()),
                         typeColor, typeName,
                         o.getPrice(), o.getQuantity(),
                         o.getPrice() * o.getQuantity()

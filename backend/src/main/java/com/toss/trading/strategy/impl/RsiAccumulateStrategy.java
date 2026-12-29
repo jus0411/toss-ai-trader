@@ -117,7 +117,7 @@ public class RsiAccumulateStrategy implements TradingStrategy {
     /**
      * Wilder's RSI 계산식
      */
-    private double calculateRsi(List<TossDto.CandleDto> candles, int period) {
+    public static double calculateRsi(List<TossDto.CandleDto> candles, int period) {
         int n = candles.size();
         if (n <= period) return 0.0;
 

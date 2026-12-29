@@ -1,14 +1,28 @@
 server:
   port: 8081
+  # 로그인 기능이 없으므로 이 PC에서만 접속 허용
+  address: 127.0.0.1
 spring:
+  # 메일이나 외부 조회가 느려도 매매 감시와 텔레그램 명령이 함께 밀리지 않도록 분리
+  task:
+    scheduling:
+      pool:
+        size: 4
   datasource:
     url: jdbc:sqlite:toss-trading.db
     driver-class-name: org.sqlite.JDBC
+    hikari:
+      # 동시 쓰기로 인한 "database is locked" 방지: 트랜잭션 시작 시 쓰기 잠금을 얻고 최대 10초 대기
+      data-source-properties:
+        transaction_mode: IMMEDIATE
+        journal_mode: WAL
+        busy_timeout: 10000
   jpa:
+    open-in-view: false
     database-platform: org.hibernate.community.dialect.SQLiteDialect
     hibernate:
       ddl-auto: update
-    show-sql: true
+    show-sql: false
     properties:
       hibernate:
         format_sql: true
@@ -23,11 +37,17 @@ spring:
           auth: true
           starttls:
             enable: true
+            required: true
+          connectiontimeout: 10000
+          timeout: 10000
+          writetimeout: 10000
 
 # 토스 OpenAPI 및 매매 봇 설정
 trading:
-  # 'mock' (가상 트레이딩) 또는 'real' (실제 토스 API 주문 전송)
+  # mock(가상 트레이딩)만 지원. 다른 값이면 서버가 시작되지 않음
   mode: ${TRADING_MODE:mock}
+  # 뉴스 제목만으로 자동 매수할지 여부. 기본은 알림만 보냄
+  news-auto-buy: ${NEWS_AUTO_BUY:false}
   toss:
     client-id: ${TOSS_CLIENT_ID:}
     client-secret: ${TOSS_CLIENT_SECRET:}
@@ -36,11 +56,12 @@ trading:
   telegram:
     bot-token: ${TELEGRAM_BOT_TOKEN:}
     chat-id: ${TELEGRAM_CHAT_ID:}
+    api-url: https://api.telegram.org
   report:
     email-recipient: ${REPORT_EMAIL_RECIPIENT:}
   gemini:
     api-key: ${GEMINI_API_KEY:}
-  openai:
-    api-key: ${OPENAI_API_KEY:}
+    model: ${GEMINI_MODEL:gemini-3.8-flash}
   groq:
     api-key: ${GROQ_API_KEY:}
+    model: ${GROQ_MODEL:openai/gpt-oss-120b}

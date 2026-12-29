@@ -10,6 +10,9 @@ import com.toss.trading.repository.TradingBotRepository;
 import com.toss.trading.toss.TossApiClient;
 import com.toss.trading.toss.dto.TossDto;
 import com.toss.trading.ai.GeminiAiService;
+import com.toss.trading.security.InvalidRequestException;
+import com.toss.trading.security.RequestValidator;
+import org.springframework.http.HttpStatus;
 import org.springframework.web.bind.annotation.*;
 
 import java.math.BigDecimal;
@@ -45,6 +48,8 @@ public class DashboardController {
     private final com.toss.trading.ai.AiCommitteeService aiCommitteeService;
     private final com.toss.trading.ai.AiChatService aiChatService;
     private final com.toss.trading.ai.RealStockPriceService realStockPriceService;
+    private final com.toss.trading.backtest.BacktestService backtestService;
+    private final RequestValidator validator;
 
     public DashboardController(
             TradingBotRepository botRepository,
@@ -60,7 +65,9 @@ public class DashboardController {
             com.toss.trading.ai.RetailSentimentService retailSentimentService,
             com.toss.trading.ai.AiCommitteeService aiCommitteeService,
             com.toss.trading.ai.AiChatService aiChatService,
-            com.toss.trading.ai.RealStockPriceService realStockPriceService) {
+            com.toss.trading.ai.RealStockPriceService realStockPriceService,
+            com.toss.trading.backtest.BacktestService backtestService,
+            RequestValidator validator) {
         this.botRepository = botRepository;
         this.orderRepository = orderRepository;
         this.assetHistoryRepository = assetHistoryRepository;
@@ -75,6 +82,8 @@ public class DashboardController {
         this.aiCommitteeService = aiCommitteeService;
         this.aiChatService = aiChatService;
         this.realStockPriceService = realStockPriceService;
+        this.backtestService = backtestService;
+        this.validator = validator;
     }
 
     /**
@@ -82,7 +91,7 @@ public class DashboardController {
      */
     @GetMapping("/summary")
     public Map<String, Object> getAssetSummary() {
-        List<AssetHistory> history = assetHistoryRepository.findAllByOrderByRecordTimeAsc();
+        List<AssetHistory> history = assetHistoryRepository.findAllByOrderByRecordTimeAscIdAsc();
         
         // 데이터가 아예 없으면 초기화
         if (history.isEmpty()) {
@@ -158,6 +167,7 @@ public class DashboardController {
         Map<String, Object> response = new HashMap<>();
         response.put("latestAsset", latest);
         response.put("history", history);
+        response.put("previousTotalAsset", com.toss.trading.risk.AssetValuationService.dailyBaseline(history).getTotalAsset());
         response.put("holdings", holdingItems);
         return response;
     }
@@ -182,44 +192,59 @@ public class DashboardController {
      * 봇 등록 또는 수정
      */
     @PostMapping("/bots")
-    public TradingBot saveOrUpdateBot(@RequestBody TradingBot bot) {
-        // 주식 종목명 검증 및 없을 시 토스 API로 마스터 데이터 매핑 생략하고 디폴트 부여
-        if (bot.getStockName() == null || bot.getStockName().isEmpty()) {
-            bot.setStockName("종목(" + bot.getStockCode() + ")");
-        }
-        
-        // 기존 봇이 존재하면 업데이트, 없으면 신규 저장
-        Optional<TradingBot> existing = botRepository.findByStockCode(bot.getStockCode());
-        if (existing.isPresent()) {
-            TradingBot updated = existing.get();
-            updated.setAlgorithmType(bot.getAlgorithmType());
-            updated.setParameters(bot.getParameters());
-            updated.setActive(bot.isActive());
-            updated.setStopLossPercent(bot.getStopLossPercent());
-            updated.setTakeProfitPercent(bot.getTakeProfitPercent());
-            return botRepository.save(updated);
-        }
-        return botRepository.save(bot);
+    public TradingBot saveOrUpdateBot(@RequestBody BotRequest request) {
+        TradingBot bot = botRepository.findByStockCode(botCode(request)).orElseGet(TradingBot::new);
+        return botRepository.save(apply(request, bot));
     }
 
     /**
      * 봇 상세 수정 API
      */
     @PutMapping("/bots/{id}")
-    public TradingBot updateBot(@PathVariable Long id, @RequestBody TradingBot request) {
-        TradingBot bot = botRepository.findById(id)
-                .orElseThrow(() -> new IllegalArgumentException("Bot not found with ID: " + id));
-        bot.setStockCode(request.getStockCode());
-        bot.setStockName(request.getStockName());
-        bot.setAlgorithmType(request.getAlgorithmType());
-        bot.setParameters(request.getParameters());
-        bot.setStopLossPercent(request.getStopLossPercent());
-        bot.setTakeProfitPercent(request.getTakeProfitPercent());
-        bot.setActive(request.isActive());
+    public TradingBot updateBot(@PathVariable Long id, @RequestBody BotRequest request) {
+        TradingBot bot = findBot(id);
+        botRepository.findByStockCode(botCode(request)).filter(other -> !other.getId().equals(id)).ifPresent(other -> {
+            throw new InvalidRequestException(HttpStatus.CONFLICT, "같은 종목의 봇이 이미 있습니다.");
+        });
+        return botRepository.save(apply(request, bot));
+    }
+
+    private TradingBot findBot(Long id) {
+        return botRepository.findById(id)
+                .orElseThrow(() -> new InvalidRequestException(HttpStatus.NOT_FOUND, "봇을 찾을 수 없습니다."));
+    }
+
+    /** 리밸런싱 봇은 종목코드 대신 PORTFOLIO를 사용합니다. */
+    private String botCode(BotRequest request) {
+        return "REBALANCING".equals(validator.algorithm(request.algorithmType()))
+                ? RequestValidator.PORTFOLIO
+                : validator.stockCode(request.stockCode());
+    }
+
+    private TradingBot apply(BotRequest request, TradingBot bot) {
+        String code = botCode(request);
+        bot.setParameters(validator.parameters(request.algorithmType(), request.parameters()));
+        bot.setStopLossPercent(validator.riskPercent(request.stopLossPercent(), "손절", 99));
+        bot.setTakeProfitPercent(validator.riskPercent(request.takeProfitPercent(), "익절", 1000));
+        bot.setStockName(RequestValidator.PORTFOLIO.equals(code) ? "자산 배분 포트폴리오" : resolveStockName(code, request.stockName()));
+        bot.setStockCode(code);
+        bot.setAlgorithmType(request.algorithmType());
+        bot.setActive(request.active());
         if (!bot.isActive()) {
             bot.setStatusMessage("정지됨 / 감시 대기");
         }
-        return botRepository.save(bot);
+        return bot;
+    }
+
+    /** 종목명은 서버 목록이나 시세 조회 결과를 우선하고, 둘 다 없을 때만 검사한 입력값을 씁니다. */
+    private String resolveStockName(String code, String requested) {
+        for (Map<String, String> master : STOCK_MASTER) {
+            if (code.equals(master.get("code"))) {
+                return master.get("name");
+            }
+        }
+        var quote = realStockPriceService.getQuotes(List.of(code)).get(code);
+        return validator.stockName(quote != null && !quote.name().isBlank() ? quote.name() : requested);
     }
 
     /**
@@ -227,8 +252,7 @@ public class DashboardController {
      */
     @PostMapping("/bots/{id}/toggle")
     public TradingBot toggleBot(@PathVariable Long id) {
-        TradingBot bot = botRepository.findById(id)
-                .orElseThrow(() -> new IllegalArgumentException("Bot not found with ID: " + id));
+        TradingBot bot = findBot(id);
         bot.setActive(!bot.isActive());
         if (!bot.isActive()) {
             bot.setStatusMessage("정지됨 / 감시 대기");
@@ -241,7 +265,7 @@ public class DashboardController {
      */
     @DeleteMapping("/bots/{id}")
     public Map<String, Object> deleteBot(@PathVariable Long id) {
-        botRepository.deleteById(id);
+        botRepository.delete(findBot(id));
         Map<String, Object> result = new HashMap<>();
         result.put("success", true);
         return result;
@@ -252,9 +276,20 @@ public class DashboardController {
      */
     @GetMapping("/prices")
     public List<TossDto.PriceDto> getPrices() {
-        List<TradingBot> bots = botRepository.findAll();
-        List<String> symbols = bots.stream().map(TradingBot::getStockCode).distinct().toList();
-        return apiClient.getPrices(symbols);
+        java.util.Set<String> symbols = new java.util.LinkedHashSet<>();
+        for (TradingBot bot : botRepository.findAll()) {
+            if ("PORTFOLIO".equalsIgnoreCase(bot.getStockCode())) {
+                try {
+                    objectMapper.readTree(bot.getParameters()).fieldNames().forEachRemaining(symbols::add);
+                } catch (Exception e) {
+                    System.err.println("Failed to parse portfolio targets: " + e.getMessage());
+                }
+            } else {
+                symbols.add(bot.getStockCode());
+            }
+        }
+        symbols.addAll(com.toss.trading.domain.Position.openPositions(orderRepository.findAllByOrderByOrderTimeDesc()).keySet());
+        return apiClient.getPrices(List.copyOf(symbols));
     }
 
     /**
@@ -265,7 +300,7 @@ public class DashboardController {
             @RequestParam String symbol,
             @RequestParam(defaultValue = "1d") String interval,
             @RequestParam(defaultValue = "15") int count) {
-        return apiClient.getCandles(symbol, interval, count);
+        return apiClient.getCandles(validator.stockCode(symbol), interval, Math.max(1, Math.min(count, 200)));
     }
 
     // 국내 상장 주요 50개 종목 마스터 리스트
@@ -318,7 +353,7 @@ public class DashboardController {
         Map.of("code", "329180", "name", "HD현대중공업"),
         Map.of("code", "010140", "name", "삼성중공업"),
         Map.of("code", "009150", "name", "삼성전기"),
-        Map.of("code", "018260", "name", "대한전선"),
+        Map.of("code", "018260", "name", "삼성SDS"),
         Map.of("code", "004020", "name", "현대제철")
     );
 
@@ -327,58 +362,22 @@ public class DashboardController {
      */
     @GetMapping("/hot-stocks")
     public Map<String, Object> getHotStocks() {
-        java.util.Random random = new java.util.Random();
-        List<Map<String, Object>> simulatedList = new java.util.ArrayList<>();
-
-        for (Map<String, String> master : STOCK_MASTER) {
-            Map<String, Object> stock = new HashMap<>();
-            String code = master.get("code");
-            String name = master.get("name");
-            
-            Map<String, Object> realInfo = realStockPriceService.getRealStockBasicInfo(code);
-            if ((Boolean) realInfo.getOrDefault("success", false)) {
-                BigDecimal lastPrice = (BigDecimal) realInfo.get("price");
-                double changePercent = (Double) realInfo.get("changeRatio");
-                stock.put("symbol", code);
-                stock.put("name", name);
-                stock.put("lastPrice", lastPrice.longValue());
-                stock.put("changePercent", Math.round(changePercent * 100.0) / 100.0);
-                stock.put("volume", 500000L + random.nextInt(500000));
-            } else {
-                // 시뮬레이션용 가격 세팅
-                double basePrice = 50000;
-                if ("005930".equals(code)) basePrice = 60000;
-                else if ("000660".equals(code)) basePrice = 160000;
-                else if ("373220".equals(code)) basePrice = 350000;
-                else basePrice = 20000 + random.nextInt(80000);
-
-                double changePercent = -8.5 + (random.nextDouble() * 17.0);
-                double lastPrice = basePrice * (1 + changePercent / 100.0);
-                long volume = 50000 + random.nextInt(9500000);
-
-                stock.put("symbol", code);
-                stock.put("name", name);
-                stock.put("lastPrice", Math.round(lastPrice));
-                stock.put("changePercent", Math.round(changePercent * 100.0) / 100.0);
-                stock.put("volume", volume);
-            }
-            simulatedList.add(stock);
-        }
+        List<Map<String, Object>> stocks = toStockItems(STOCK_MASTER);
 
         // 1. 급상승 정렬 (변동률 내림차순)
-        List<Map<String, Object>> gainers = simulatedList.stream()
+        List<Map<String, Object>> gainers = stocks.stream()
                 .sorted((a, b) -> Double.compare((Double) b.get("changePercent"), (Double) a.get("changePercent")))
                 .limit(6)
                 .toList();
 
         // 2. 급하락 정렬 (변동률 오름차순)
-        List<Map<String, Object>> losers = simulatedList.stream()
+        List<Map<String, Object>> losers = stocks.stream()
                 .sorted((a, b) -> Double.compare((Double) a.get("changePercent"), (Double) b.get("changePercent")))
                 .limit(6)
                 .toList();
 
         // 3. 거래량 상위 (거래량 내림차순)
-        List<Map<String, Object>> volumes = simulatedList.stream()
+        List<Map<String, Object>> volumes = stocks.stream()
                 .sorted((a, b) -> Long.compare((Long) b.get("volume"), (Long) a.get("volume")))
                 .limit(6)
                 .toList();
@@ -400,8 +399,6 @@ public class DashboardController {
         }
         
         String cleanQuery = query.trim().toLowerCase();
-        java.util.Random random = new java.util.Random();
-        List<Map<String, Object>> results = new java.util.ArrayList<>();
 
         List<Map<String, String>> matchedMasters = new ArrayList<>();
         for (Map<String, String> master : STOCK_MASTER) {
@@ -413,61 +410,31 @@ public class DashboardController {
             }
         }
 
-        List<String> matchedCodes = matchedMasters.stream().map(m -> m.get("code")).toList();
-        List<TossDto.PriceDto> realPrices = Collections.emptyList();
-        if (!matchedCodes.isEmpty()) {
-            try {
-                realPrices = apiClient.getPrices(matchedCodes);
-            } catch (Exception e) {
-                System.err.println("Failed to fetch real prices for search query: " + e.getMessage());
-            }
-        }
+        return toStockItems(matchedMasters);
+    }
 
-        Map<String, TossDto.PriceDto> priceMap = new HashMap<>();
-        for (TossDto.PriceDto p : realPrices) {
-            if (p.getSymbol() != null) {
-                priceMap.put(p.getSymbol(), p);
+    /** 실제 시세가 조회된 종목만 화면용 항목으로 변환합니다. */
+    private List<Map<String, Object>> toStockItems(List<Map<String, String>> masters) {
+        var quotes = realStockPriceService.getQuotes(masters.stream().map(m -> m.get("code")).toList());
+        List<Map<String, Object>> items = new ArrayList<>();
+        for (Map<String, String> master : masters) {
+            var quote = quotes.get(master.get("code"));
+            if (quote == null) {
+                continue;
             }
-        }
-
-        for (Map<String, String> master : matchedMasters) {
-            String code = master.get("code");
-            String name = master.get("name");
             Map<String, Object> stock = new HashMap<>();
-
-            Map<String, Object> realInfo = realStockPriceService.getRealStockBasicInfo(code);
-            if ((Boolean) realInfo.getOrDefault("success", false)) {
-                BigDecimal lastPrice = (BigDecimal) realInfo.get("price");
-                double changePercent = (Double) realInfo.get("changeRatio");
-                stock.put("symbol", code);
-                stock.put("name", name);
-                stock.put("lastPrice", lastPrice.longValue());
-                stock.put("changePercent", Math.round(changePercent * 100.0) / 100.0);
-                stock.put("volume", 500000L + random.nextInt(4500000));
-            } else {
-                double basePrice = 50000;
-                if ("005930".equals(code)) basePrice = 57100;
-                else if ("000660".equals(code)) basePrice = 163200;
-                else if ("373220".equals(code)) basePrice = 350000;
-                else basePrice = 20000 + random.nextInt(80000);
-
-                double changePercent = -1.5 + (random.nextDouble() * 3.0);
-                double lastPrice = basePrice * (1 + changePercent / 100.0);
-                long volume = 50000 + random.nextInt(9500000);
-
-                stock.put("symbol", code);
-                stock.put("name", name);
-                stock.put("lastPrice", Math.round(lastPrice));
-                stock.put("changePercent", Math.round(changePercent * 100.0) / 100.0);
-                stock.put("volume", volume);
-            }
-            results.add(stock);
+            stock.put("symbol", quote.symbol());
+            stock.put("name", master.get("name"));
+            stock.put("lastPrice", quote.price().longValue());
+            stock.put("changePercent", quote.changePercent());
+            stock.put("volume", quote.volume());
+            items.add(stock);
         }
-        return results;
+        return items;
     }
 
     /**
-     * 과거 15일 간의 매매 전략 백테스팅 엔진
+     * 실제 일봉 기반 매매 전략 백테스팅 엔진
      */
     @GetMapping("/backtest")
     public Map<String, Object> runBacktest(
@@ -475,161 +442,17 @@ public class DashboardController {
             @RequestParam String algorithmType,
             @RequestParam String parameters) {
         
-        // 1. 과거 캔들 데이터 40개 조회 (이평선 계산 범위 확보)
-        List<TossDto.CandleDto> candles = apiClient.getCandles(symbol, "1d", 40);
-        if (candles.size() < 20) {
-            Map<String, Object> err = new HashMap<>();
-            err.put("success", false);
-            err.put("message", "백테스팅을 위한 역사적 데이터가 충분하지 않습니다. (최소 20일 필요)");
-            return err;
-        }
-
-        // Recharts 및 루프 연산을 위해 날짜 순 정렬 (과거 -> 최근)
-        List<TossDto.CandleDto> sortedCandles = new java.util.ArrayList<>(candles);
-        java.util.Collections.reverse(sortedCandles);
-
-        // 2. 파라미터 파싱
-        double amount = 10000.0;
-        double dropPercent = 5.0;
-        int lookbackDays = 10;
-        double targetProfitPercent = 10.0;
-        int shortPeriod = 5;
-        int longPeriod = 20;
-
-        try {
-            Map<String, Object> params = objectMapper.readValue(parameters, Map.class);
-            if (params.containsKey("amount")) amount = ((Number) params.get("amount")).doubleValue();
-            if (params.containsKey("dropPercent")) dropPercent = ((Number) params.get("dropPercent")).doubleValue();
-            if (params.containsKey("lookbackDays")) lookbackDays = ((Number) params.get("lookbackDays")).intValue();
-            if (params.containsKey("targetProfitPercent")) targetProfitPercent = ((Number) params.get("targetProfitPercent")).doubleValue();
-            if (params.containsKey("shortPeriod")) shortPeriod = ((Number) params.get("shortPeriod")).intValue();
-            if (params.containsKey("longPeriod")) longPeriod = ((Number) params.get("longPeriod")).intValue();
-        } catch (Exception e) {
-            System.err.println("Backtest param parse error: " + e.getMessage());
-        }
-
-        // 3. 시뮬레이션 변수 초기화
-        double cash = 10_000_000.0;
-        double holdings = 0.0;
-        double initialAsset = 10_000_000.0;
-        
-        int totalTrades = 0;
-        int winTrades = 0;
-        double lastBuyPrice = 0.0;
-
-        List<Map<String, Object>> historyList = new java.util.ArrayList<>();
-
-        // 장기 이평선 계산을 위한 시작 지점 지정 (최소 longPeriod(20일) 개의 데이터 패딩 필요)
-        int startIndex = Math.max(longPeriod, lookbackDays);
-        if (startIndex >= sortedCandles.size()) {
-            startIndex = sortedCandles.size() / 2;
-        }
-
-        for (int i = startIndex; i < sortedCandles.size(); i++) {
-            TossDto.CandleDto candle = sortedCandles.get(i);
-            double close = candle.getClose().doubleValue();
-            String date = candle.getTimestamp().split("T")[0];
-
-            boolean triggerBuy = false;
-            boolean triggerSell = false;
-
-            if ("ACCUMULATION".equalsIgnoreCase(algorithmType)) {
-                // 매일 적립식 분할 매수
-                triggerBuy = true;
-            } 
-            else if ("DROP_BUY".equalsIgnoreCase(algorithmType)) {
-                // 낙폭 과대 매수 판정: 최근 lookbackDays 동안의 최고 종가 대비 dropPercent% 하락 여부
-                double maxClose = 0.0;
-                for (int j = i - lookbackDays; j < i; j++) {
-                    maxClose = Math.max(maxClose, sortedCandles.get(j).getClose().doubleValue());
-                }
-                
-                if (maxClose > 0 && ((maxClose - close) / maxClose * 100.0) >= dropPercent) {
-                    if (holdings == 0.0) {
-                        triggerBuy = true;
-                    }
-                }
-
-                // 익절 판정: 매수단가 대비 targetProfitPercent% 이상 상승 시 전량 매도
-                if (holdings > 0.0 && lastBuyPrice > 0.0 && ((close - lastBuyPrice) / lastBuyPrice * 100.0) >= targetProfitPercent) {
-                    triggerSell = true;
-                }
-            } 
-            else if ("MA_CROSS".equalsIgnoreCase(algorithmType)) {
-                // 오늘 이동평균선 계산
-                double todayShortMa = getMA(sortedCandles, i, shortPeriod);
-                double todayLongMa = getMA(sortedCandles, i, longPeriod);
-                
-                // 어제 이동평균선 계산
-                double yesterdayShortMa = getMA(sortedCandles, i - 1, shortPeriod);
-                double yesterdayLongMa = getMA(sortedCandles, i - 1, longPeriod);
-
-                // 골든크로스 (매수)
-                if (yesterdayShortMa < yesterdayLongMa && todayShortMa >= todayLongMa) {
-                    triggerBuy = true;
-                }
-                // 데드크로스 (매도)
-                if (yesterdayShortMa > yesterdayLongMa && todayShortMa <= todayLongMa) {
-                    triggerSell = true;
-                }
-            }
-
-            // 주문 실행 시뮬레이션
-            if (triggerBuy && cash >= amount) {
-                double buyQty = amount / close;
-                cash -= buyQty * close;
-                holdings += buyQty;
-                lastBuyPrice = close;
-                totalTrades++;
-            }
-            if (triggerSell && holdings > 0) {
-                cash += holdings * close;
-                holdings = 0.0;
-                lastBuyPrice = 0.0;
-                totalTrades++;
-                winTrades++; // 익절 성공
-            }
-
-            double totalAsset = cash + (holdings * close);
-            
-            Map<String, Object> hist = new HashMap<>();
-            hist.put("date", date);
-            hist.put("totalAsset", Math.round(totalAsset));
-            hist.put("close", close);
-            historyList.add(hist);
-        }
-
-        double finalAsset = cash + (holdings * sortedCandles.get(sortedCandles.size() - 1).getClose().doubleValue());
-        double totalProfitRate = ((finalAsset - initialAsset) / initialAsset) * 100.0;
-
-        Map<String, Object> result = new HashMap<>();
-        result.put("success", true);
-        result.put("history", historyList);
-        result.put("totalTrades", totalTrades);
-        result.put("winTrades", winTrades);
-        result.put("finalAsset", Math.round(finalAsset));
-        result.put("profitRate", Math.round(totalProfitRate * 100.0) / 100.0);
-        return result;
-    }
-
-    private double getMA(List<TossDto.CandleDto> candles, int index, int period) {
-        double sum = 0.0;
-        int count = 0;
-        for (int i = index - period + 1; i <= index; i++) {
-            if (i >= 0 && i < candles.size()) {
-                sum += candles.get(i).getClose().doubleValue();
-                count++;
-            }
-        }
-        return count > 0 ? sum / count : 0.0;
+        validator.algorithm(algorithmType);
+        return backtestService.run(validator.stockCode(symbol), algorithmType, validator.parameters(algorithmType, parameters));
     }
 
     /**
      * Gemini AI 실시간 퀀트 차트 분석 및 대응전략 획득 (뉴스 및 예수금 추천수량 포함)
      */
-    @GetMapping("/ai-analysis")
+    @PostMapping("/ai-analysis")
     public Map<String, Object> getAiAnalysis(@RequestParam String symbol) {
-        List<TossDto.CandleDto> candles = apiClient.getCandles(symbol, "1d", 15);
+        validator.stockCode(symbol);
+        List<TossDto.CandleDto> candles = apiClient.getCandles(symbol, "1d", 30);
         if (candles.isEmpty()) {
             Map<String, Object> err = new HashMap<>();
             err.put("rating", "HOLD");
@@ -650,7 +473,7 @@ public class DashboardController {
 
         // 1. 최신 자산 예수금 조회
         double cash = 10000000.0; // 기본 1천만 원
-        Optional<AssetHistory> latestAsset = assetHistoryRepository.findFirstByOrderByRecordTimeDesc();
+        Optional<AssetHistory> latestAsset = assetHistoryRepository.findFirstByOrderByRecordTimeDescIdDesc();
         if (latestAsset.isPresent()) {
             cash = latestAsset.get().getCashBalance();
         }
@@ -663,32 +486,34 @@ public class DashboardController {
      * 주주 본인 의지에 의한 즉시 수동 시장가 매수/매도 API
      */
     @PostMapping("/orders/manual")
-    public OrderRecord manualTrade(@RequestBody Map<String, Object> req) {
-        String stockCode = (String) req.get("stockCode");
-        String stockName = (String) req.get("stockName");
-        String orderType = (String) req.get("orderType"); // "BUY" 또는 "SELL"
-        int quantity = ((Number) req.getOrDefault("quantity", 1)).intValue();
+    public OrderRecord manualTrade(@RequestBody ManualOrderRequest req) {
+        String stockCode = validator.stockCode(req.stockCode());
+        int quantity = validator.quantity(req.quantity());
+        boolean isBuy = "BUY".equals(req.orderType());
+        if (!isBuy && !"SELL".equals(req.orderType())) {
+            throw new InvalidRequestException("주문 구분은 BUY 또는 SELL이어야 합니다.");
+        }
 
-        // 실시간 현재가 획득
-        List<TossDto.CandleDto> candles = apiClient.getCandles(stockCode, "1d", 1);
-        BigDecimal currentPrice = candles.isEmpty() ? BigDecimal.valueOf(60000) : candles.get(0).getClose();
+        // 실시간 현재가 획득 (없으면 임의 가격으로 체결하지 않음)
+        BigDecimal currentPrice = apiClient.getPriceMap(List.of(stockCode)).get(stockCode);
+        if (currentPrice == null) {
+            throw new InvalidRequestException(HttpStatus.SERVICE_UNAVAILABLE, "현재가를 조회하지 못해 주문하지 않았습니다.");
+        }
 
         // 수동 매매용 임시 봇 객체 생성
         TradingBot tempBot = new TradingBot();
         tempBot.setStockCode(stockCode);
-        tempBot.setStockName(stockName);
+        tempBot.setStockName(resolveStockName(stockCode, req.stockName()));
         tempBot.setAlgorithmType("MANUAL");
         tempBot.setActive(true);
-        // 수동 매도 분할 수량 지정을 위해 parameters에 임시 주입
-        tempBot.setParameters(String.format("{\"manualSellQty\": %d}", quantity));
 
-        OrderRecord orderRecord = null;
-        if ("BUY".equalsIgnoreCase(orderType)) {
+        OrderRecord orderRecord;
+        if (isBuy) {
             // 정수 매수 수량 = quantity * price 금액만큼 주문 처리
             BigDecimal targetAmount = currentPrice.multiply(BigDecimal.valueOf(quantity));
             orderRecord = orderService.executeBuy(tempBot, currentPrice, targetAmount);
-        } else if ("SELL".equalsIgnoreCase(orderType)) {
-            orderRecord = orderService.executeSell(tempBot, currentPrice);
+        } else {
+            orderRecord = orderService.executeSell(tempBot, currentPrice, BigDecimal.valueOf(quantity));
         }
 
         if (orderRecord != null) {
@@ -702,10 +527,13 @@ public class DashboardController {
      */
     @GetMapping("/diaries")
     public List<TradingDiary> getTradingDiaries() {
-        try {
-            tradingDiaryService.generateDailyDiary();
-        } catch (Exception e) {
-            System.err.println("Auto trigger daily diary generation failed: " + e.getMessage());
+        // 일지는 하루 한 번만 저장되므로 장 마감(16시) 전에는 만들지 않습니다.
+        if (java.time.LocalTime.now().getHour() >= 16) {
+            try {
+                tradingDiaryService.generateDailyDiary();
+            } catch (Exception e) {
+                System.err.println("Auto trigger daily diary generation failed: " + e.getMessage());
+            }
         }
         return tradingDiaryRepository.findAll();
     }
@@ -713,9 +541,10 @@ public class DashboardController {
     /**
      * Gemini + ChatGPT 듀얼 AI 투자위원회 종합 의견 조회 API
      */
-    @GetMapping("/ai-committee")
+    @PostMapping("/ai-committee")
     public Map<String, Object> getAiCommitteeReport(@RequestParam String symbol) {
-        List<TossDto.CandleDto> candles = apiClient.getCandles(symbol, "1d", 15);
+        validator.stockCode(symbol);
+        List<TossDto.CandleDto> candles = apiClient.getCandles(symbol, "1d", 30);
         if (candles.isEmpty()) {
             Map<String, Object> err = new HashMap<>();
             err.put("consensusRating", "HOLD");
@@ -733,7 +562,7 @@ public class DashboardController {
         }
 
         double cash = 10000000.0;
-        Optional<AssetHistory> latestAsset = assetHistoryRepository.findFirstByOrderByRecordTimeDesc();
+        Optional<AssetHistory> latestAsset = assetHistoryRepository.findFirstByOrderByRecordTimeDescIdDesc();
         if (latestAsset.isPresent()) {
             cash = latestAsset.get().getCashBalance();
         }
@@ -744,8 +573,9 @@ public class DashboardController {
     /**
      * 실시간 개미 여론 온도 분석 API
      */
-    @GetMapping("/sentiment")
+    @PostMapping("/sentiment")
     public Map<String, Object> getSentimentGauge(@RequestParam String symbol) {
+        validator.stockCode(symbol);
         String name = "종목";
         for (Map<String, String> master : STOCK_MASTER) {
             if (symbol.equals(master.get("code"))) {
@@ -761,33 +591,7 @@ public class DashboardController {
      */
     @GetMapping("/arena")
     public List<Map<String, Object>> getStrategyArena() {
-        java.util.Random random = new java.util.Random();
-        List<Map<String, Object>> leaderBoard = new ArrayList<>();
-
-        String[] strategies = {"RSI 스마트 모으기", "낙폭 과대 매수 (DROP_BUY)", "골든크로스 돌파 (MA_CROSS)"};
-        String[] symbols = {"005930", "000660", "352820"};
-        String[] names = {"삼성전자", "SK하이닉스", "하이브"};
-
-        for (int i = 0; i < strategies.length; i++) {
-            for (int j = 0; j < symbols.length; j++) {
-                Map<String, Object> record = new HashMap<>();
-                record.put("strategy", strategies[i]);
-                record.put("stockName", names[j]);
-                record.put("stockCode", symbols[j]);
-                
-                double baseRate = 2.5 + random.nextDouble() * 12.0;
-                if (i == 0) baseRate += 3.5;
-                else if (i == 1) baseRate -= 2.0;
-                
-                record.put("profitRate", Math.round(baseRate * 100.0) / 100.0);
-                record.put("totalTrades", 3 + random.nextInt(15));
-                record.put("winRate", 60 + random.nextInt(35));
-                leaderBoard.add(record);
-            }
-        }
-
-        leaderBoard.sort((a, b) -> Double.compare((Double) b.get("profitRate"), (Double) a.get("profitRate")));
-        return leaderBoard;
+        return backtestService.arena();
     }
 
     /**
@@ -796,6 +600,9 @@ public class DashboardController {
     @PostMapping("/ai-chat")
     public Map<String, Object> chatWithAi(@RequestBody Map<String, String> request) {
         String message = request.getOrDefault("message", "");
+        if (message.isBlank() || message.length() > 1000) {
+            throw new InvalidRequestException("질문은 1자 이상 1,000자 이하로 입력해야 합니다.");
+        }
         return aiChatService.chatWithAi(message);
     }
 }

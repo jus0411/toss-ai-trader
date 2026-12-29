@@ -36,7 +36,8 @@ public class AiCommitteeService {
         result.put("openai", openAiReport);
 
         // 3. 합의(Consensus) 도출
-        if (openAiReport != null) {
+        boolean geminiIsAi = !Boolean.TRUE.equals(geminiReport.get("mock"));
+        if (openAiReport != null && geminiIsAi) {
             String gRating = String.valueOf(geminiReport.getOrDefault("rating", "HOLD")).toUpperCase();
             String oRating = String.valueOf(openAiReport.getOrDefault("rating", "HOLD")).toUpperCase();
 
@@ -65,15 +66,16 @@ public class AiCommitteeService {
             result.put("consensusScore", consensusScore);
             result.put("mode", "DUAL");
         } else {
-            // 단일 LLM(Gemini) 모드인 경우
-            String rating = String.valueOf(geminiReport.getOrDefault("rating", "HOLD")).toUpperCase();
+            // AI 의견이 하나뿐이거나(SINGLE) 규칙 기반 판정만 있는 경우(RULE)
+            Map<String, Object> source = openAiReport != null ? openAiReport : geminiReport;
+            String rating = String.valueOf(source.getOrDefault("rating", "HOLD")).toUpperCase();
             int score = 50;
             if ("RECOMMEND".equals(rating)) score = 100;
             else if ("WARNING".equals(rating)) score = 0;
 
             result.put("consensusRating", rating);
             result.put("consensusScore", score);
-            result.put("mode", "SINGLE");
+            result.put("mode", openAiReport != null || geminiIsAi ? "SINGLE" : "RULE");
         }
 
         return result;
